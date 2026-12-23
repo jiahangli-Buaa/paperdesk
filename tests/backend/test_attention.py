@@ -35,9 +35,9 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(len(state['notifications']), 1)
         paper = state['manuscripts'][0]
         self.assertEqual(paper['submitted_days'], 31)
-        self.assertEqual(paper['status_days'], 31)
-        self.assertEqual(paper['status_days_source'], 'submission_date')
-        self.assertEqual(paper['status_started_at'], '2026-09-01')
+        self.assertEqual(paper['status_days'], 2)
+        self.assertEqual(paper['status_days_source'], 'observed_at')
+        self.assertEqual(paper['status_started_at'], '2026-09-30T10:00:00+08:00')
         first = state['notifications'][0]
         self.moment += timedelta(days=1)
         self.refresh_to('Awaiting Decision')
@@ -46,7 +46,7 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(len(state['notifications']), 1)
         self.assertEqual(state['notifications'][0]['old_label'], '审稿中')
         self.assertEqual(state['notifications'][0]['new_label'], '等待决定')
-        self.assertEqual(state['manuscripts'][0]['status_days'], 32)
+        self.assertEqual(state['manuscripts'][0]['status_days'], 0)
         self.app.initialize()
         self.assertEqual(len(self.app.state()['notifications']), 1)
 
@@ -60,8 +60,8 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(change['old_label'], change['new_label'])
         self.assertNotEqual(change['old_raw'], change['new_raw'])
         self.refresh_to('Awaiting Decision')
-        self.assertEqual(self.app.state()['manuscripts'][0]['status_days_source'], 'submission_date')
-        self.assertEqual(self.app.state()['manuscripts'][0]['status_days'], 29)
+        self.assertEqual(self.app.state()['manuscripts'][0]['status_days_source'], 'observed_at')
+        self.assertEqual(self.app.state()['manuscripts'][0]['status_days'], 0)
         self.assertEqual(self.app.ATTENTION.elapsed('2026-09-29T20:00:00+00:00', self.moment.date()), 0)
 
     def test_deadline_milestones_deduplicate_and_ignore_changed_or_closed_deadlines(self):

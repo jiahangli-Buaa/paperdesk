@@ -95,32 +95,46 @@ def read_account(account, journal, tracked, data_dir, interactive=False, connect
         'interactive': interactive, 'connect_only': connect_only, 'login_method': login_method,
         'browser_engine': 'firefox' if firefox_scholarone or papercept or sso else 'chromium'
     }
-    credential = None
     password = ''
+    reader = ('ojs_reader.mjs' if ojs else 'papercept_reader.mjs' if papercept else 'elsevier_reader.mjs' if elsevier
+              else 'cep_reader.mjs' if orcid else 'editorial_manager_reader.mjs'
+              if is_editorial_manager(journal['login_url']) else 'scis_reader.mjs')
+    reader_path = runtime_reader_path(reader)
+    recoverable = {'login_incomplete', 'elsevier_login_incomplete', 'orcid_login_incomplete',
+                   'read_incomplete', 'site_unavailable', 'verification_pending'}
+    attempts = 1 if interactive else 2
     try:
-        reader = ('ojs_reader.mjs' if ojs else 'papercept_reader.mjs' if papercept else 'elsevier_reader.mjs' if elsevier
-                  else 'cep_reader.mjs' if orcid else 'editorial_manager_reader.mjs'
-                  if is_editorial_manager(journal['login_url']) else 'scis_reader.mjs')
-        reader_path = runtime_reader_path(reader)
-        if not interactive and not sso:
-            result = read_with_browser(node, reader_path, payload, 180)
-        else:
+        for attempt in range(attempts):
+            try:
+                if not interactive and not sso:
+                    result = read_with_browser(node, reader_path, payload, 180)
+                else:
+                    close_profile(payload['profile_dir'])
+                    result = subprocess.run([node, str(reader_path)], input=json.dumps(payload),
+                        text=True, encoding='utf-8', capture_output=True,
+                        timeout=360 if interactive else 180, **process_options())
+                outcome = json.loads(result.stdout)
+            except (RuntimeError, subprocess.TimeoutExpired, ValueError, TypeError) as exc:
+                if attempt + 1 < attempts:
+                    close_profile(payload['profile_dir'])
+                    continue
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise PortalError('期刊网站响应超时，已自动重试；下次自动检查将继续') from None
+                raise PortalError('浏览器读取未完成，已尝试重新启动；下次自动检查将继续') from None
+            if outcome.get('ok') or outcome.get('code') not in recoverable or attempt + 1 == attempts:
+                break
+            # A new process reopens the same account profile and logs in with its
+            # saved credential, just as opening verification used to do manually.
             close_profile(payload['profile_dir'])
-            result = subprocess.run([node, str(reader_path)], input=json.dumps(payload),
-                                    text=True, encoding='utf-8', capture_output=True, timeout=360 if interactive else 180, **process_options())
-    except RuntimeError as exc:
-        raise PortalError(str(exc))
-    except subprocess.TimeoutExpired:
-        raise PortalError('期刊网站响应超时，请稍后重试')
     finally:
         payload['password'] = ''
-    try:
-        outcome = json.loads(result.stdout)
-    except (ValueError, TypeError):
-        raise PortalError('浏览器读取未完成，请重试')
+        # A finished read must not leave its page/process behind for the next run.
+        # The profile and system-protected credential remain available for login.
+        close_profile(payload['profile_dir'])
     if not outcome.get('ok'):
         messages = {
             'verification_required':'网站要求人工验证，请点击“打开验证窗口”完成验证，现有记录已保留',
+            'verification_pending':'网站验证暂未通过，已自动尝试恢复；后续刷新会继续重试，现有记录已保留',
             'login_incomplete':'期刊登录未完成，请核对账号密码，或点击“打开验证窗口”处理网站验证',
             'credentials_rejected':'期刊网站提示账号或密码不正确，请在账号管理中修改后重试',
             'account_unavailable':'期刊网站提示账号暂不可用，请打开投稿网站查看账号提示',
@@ -147,7 +161,12 @@ def is_reject_resubmit(raw):
     value = ' '.join(raw.casefold().split())
     return value == '拒稿重投' or bool(re.search(
         r'\breject(?:ed)?\s*(?:and|&|/)\s*resubmit\b|'
-        r'\breject(?:ed)?\s+with\s+(?:the\s+)?possibility\s+(?:for|of)\s+resubmission\b', value))
+        r'\breject(?:ed)?\s+with\s+(?:the\s+)?possibility\s+'
+        r'(?:(?:for|of)\s+resubmission|to\s+resubmit)\b', value))
+
+
+def is_revision_submitted(raw):
+    return ' '.join(raw.casefold().split()) in ('revised manuscript submitted', 'revision submitted')
 
 
 def normalize_status(raw, platform=''):
@@ -175,6 +194,8 @@ def normalize_status(raw, platform=''):
         return 'accepted'
     if 'withdraw' in value:
         return 'withdrawn'
+    if is_revision_submitted(raw):
+        return 'submitted'
     if 'revision' in value or 'revise' in value:
         return 'revision'
     if 'decision' in value or 'recommendation' in value:
@@ -225,3 +246,32 @@ def submission_date(value):
         return date(year, month, day).isoformat()
     except (ValueError, KeyError):
         raise PortalError('网站日期格式暂未识别') from None
+
+
+# Dates explicitly shown beside a decision or revision deadline in portal text.
+_PORTAL_DATE = r'(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[- /][A-Za-z]{3,9}[- ,/]+\d{4}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{1,2}[-/]\d{1,2}[-/]\d{4})'
+_DEADLINE_LABEL = r'(?:revision\s+(?:due(?:\s+date)?|deadline)|due(?:\s+(?:on|by|date))?|deadline|return\s+by|返修截止(?:日期)?)'
+
+
+def status_metadata(raw):
+    value = ' '.join((raw or '').split())
+    due = re.search(_DEADLINE_LABEL + r'\s*[:：]?\s*(' + _PORTAL_DATE + ')', value, re.I)
+    decision = re.search(r'\((' + _PORTAL_DATE + r')\)', re.split(_DEADLINE_LABEL, value, maxsplit=1, flags=re.I)[0])
+    if not decision:
+        decision = re.search(r'(?:status date|decision date|date of decision)\s*[:：]\s*(' + _PORTAL_DATE + ')', value, re.I)
+    result = {'status_date': '', 'due_date': ''}
+    for key, match in (('status_date', decision), ('due_date', due)):
+        if match:
+            try:
+                result[key] = submission_date(match.group(1))
+            except PortalError:
+                pass
+    return result
+
+
+def status_identity(status, raw):
+    # Deadline extensions and revision-action hints do not start a new status.
+    value = (raw or '').split('·', 1)[0]
+    value = re.split(_DEADLINE_LABEL, value, maxsplit=1, flags=re.I)[0]
+    value = re.sub(r'\(' + _PORTAL_DATE + r'\)', '', value)
+    return status, ' '.join(value.casefold().split())

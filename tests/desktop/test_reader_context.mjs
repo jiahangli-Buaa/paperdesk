@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {openReaderContext,closeReaderContext} from '../../src/readers/reader_context.mjs';
+import {openReaderContext,closeReaderContext,readerLaunchOptions} from '../../src/readers/reader_context.mjs';
 const root=await mkdtemp(join(tmpdir(),'paperdesk-context-'));
 try {
  const modulePath=join(root,'fake-browser.mjs');
@@ -16,6 +16,15 @@ try {
  const reset=await openReaderContext({...input('changed-author'),reset_session:true},{headless:false});
  assert.ok(reset.cookiesCleared&&reset.storageReset,'Changed account identity clears the old login');
  assert.equal(reset.options.headless,false,'Manual verification remains visible');
+ const options={headless:true,env:{PAPERDESK_TEST_VALUE:'retained'}};
+ const macA=await readerLaunchOptions(input('author-a'),options,'darwin');
+ const macB=await readerLaunchOptions(input('author-b'),options,'darwin');
+ assert.equal(macA.env.CFFIXED_USER_HOME,join(root,'author-a','firefox-home'));
+ assert.notEqual(macA.env.CFFIXED_USER_HOME,macB.env.CFFIXED_USER_HOME,'Firefox app data stays account-specific');
+ assert.equal(macA.env.PAPERDESK_TEST_VALUE,'retained');
+ assert.equal(options.env.CFFIXED_USER_HOME,undefined,'Caller environment is not mutated');
+ assert.equal(await readerLaunchOptions(input('author-a'),options,'win32'),options);
+ assert.equal(await readerLaunchOptions({...input('author-a'),browser_engine:'chromium'},options,'darwin'),options);
  await Promise.all([b,reset].map(closeReaderContext));
- console.log('PASS: per-account profiles, independent lifetime, changed identity, visible verification');
+ console.log('PASS: per-account profiles, independent lifetime, changed identity, visible verification, isolated macOS Firefox app data');
 }finally{await rm(root,{recursive:true,force:true});}

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {openReaderContext, closeReaderContext} from '../../src/readers/reader_context.mjs';
-import {ensureEditorialManagerLogin} from '../../src/readers/editorial_manager_login.mjs';
+import {ensureEditorialManagerLogin,openEditorialManagerAuthorMenu} from '../../src/readers/editorial_manager_login.mjs';
 import {readEditorialManagerTable} from '../../src/readers/editorial_manager_rows.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -16,7 +16,7 @@ const input = {profile_dir: profile, browser_engine: 'chromium',
   browser_module: path.join(runtime, 'browser-module/playwright-core/index.mjs'),
   username: 'fixture-author', password: '', interactive: false};
 const base = 'https://www.editorialmanager.com/fixture/';
-let context, loginPosts = 0, mode = 'frame-form', restoreQueue = false;
+let context, loginPosts = 0, mode = 'frame-form', restoreQueue = false, bounced = false;
 const open = async () => {
   context = await openReaderContext(input, {headless: true});
   await context.route(base + '**', async route => {
@@ -28,15 +28,28 @@ const open = async () => {
       const fields = new URLSearchParams(request.postData());
       assert.equal(fields.get('username'), input.username);
       assert.equal(fields.get('password'), 'synthetic-secret');
+      if (mode === 'bounce' && !bounced) {
+        bounced = true;
+        await route.fulfill({contentType:'text/html',body:`<script>location.href='${base}home'</script>`});
+        return;
+      }
       authenticated = true;
       headers['set-cookie'] = 'fixture-session=valid; Max-Age=3600; Path=/; Secure; HttpOnly';
     }
     let body;
-    if (authenticated) body = restoreQueue ? `<table id="datatable"><thead><tr>
+    if (mode === 'collapsed-frame' && authenticated && !url.pathname.endsWith('/author')) {
+      body = `<a href="#">Logout</a><a href="${base}author" target="content">Main Menu</a>
+        <iframe id="content" name="content" src="about:blank"></iframe>`;
+    } else if (authenticated) body = restoreQueue ? `<table id="datatable"><thead><tr>
       <th>Manuscript Number</th><th>Title</th><th>Initial Date Submitted</th><th>Current Status</th>
       </tr></thead><tbody><tr><td>TEST-001</td><td>Fixture manuscript</td><td>02 Oct 2026</td><td>Under Review</td></tr></tbody></table>`
       : '<h1>Author Main Menu</h1><a href="#">Submissions Being Processed</a>';
-    else if (mode === 'landing' && !url.pathname.endsWith('/login')) body = `<a href="${base}login">Login</a>`;
+    else if (mode === 'collapsed-frame') {
+      if (url.pathname.endsWith('/login')) body = `<details><summary>Alternatively, use your username and password</summary>
+        <form method="post" action="${base}signed-in" target="_top"><input name="username"><input type="password" name="password"><button>Author Login</button></form></details>`;
+      else if (url.pathname.endsWith('/home')) body = `<iframe src="${base}login"></iframe>`;
+      else body = `<a href="${base}login">Login</a><iframe id="content" src="${base}home"></iframe>`;
+    } else if (['landing','bounce'].includes(mode) && !url.pathname.endsWith('/login')) body = `<a href="${base}login">Login</a>`;
     else if (mode === 'frame-form' && !url.pathname.endsWith('/login')) body = `<iframe id="content" src="${base}login"></iframe>`;
     else body = `<form method="post" action="${base}login"><input name="username"><input type="password" name="password"><button>Author Login</button></form>`;
     await route.fulfill({headers, body});
@@ -66,7 +79,22 @@ try {
   await context.clearCookies(); mode = 'top-form';
   await login(page);
   assert.equal(loginPosts, 3); // Direct login form also works without a navigation link.
-  console.log('EM framed/direct login, Login navigation, browser restart and expired-session recovery passed.');
+  await context.clearCookies(); mode = 'collapsed-frame';
+  let detachedLogin = false;
+  page.on('framedetached', frame => {if (frame.url() === base + 'login') detachedLogin = true;});
+  await login(page);
+  assert.equal(loginPosts, 4); // Nested CJA-style disclosure submits through a full-page navigation.
+  assert.equal(detachedLogin, true);
+  assert.equal(await page.locator('#logoutLink').count(), 0);
+  assert.equal(await page.getByRole('link', {name:'Logout', exact:true}).isVisible(), true);
+  await openEditorialManagerAuthorMenu(page);
+  await page.frameLocator('#content').getByRole('heading', {name:'Author Main Menu', exact:true}).waitFor();
+  await login(page);
+  assert.equal(loginPosts, 4); // An authenticated home page also recovers through its visible menu link.
+  await context.clearCookies(); mode = 'bounce';
+  await login(page);
+  assert.equal(loginPosts, 6); // A login redirect back to the public home page reopens the new login form.
+  console.log('EM framed/direct/collapsed login, top-page navigation, author menu, browser restart and expired-session recovery passed.');
 } finally {
   if (context) await closeReaderContext(context);
   await rm(profile, {recursive: true, force: true});

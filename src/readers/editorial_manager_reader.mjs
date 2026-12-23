@@ -2,16 +2,12 @@
 import {mkdir, chmod, writeFile} from 'node:fs/promises';
 import {openReaderContext,closeReaderContext} from './reader_context.mjs';
 import {isEditorialManagerUrl} from './portal_urls.mjs';
-import {readEditorialManagerTable,expandEditorialManagerPage} from './editorial_manager_rows.mjs';
+import {readEditorialManagerQueues,editorialManagerScope,openEditorialManagerAuthorMenu} from './editorial_manager_queues.mjs';
 import {ensureEditorialManagerLogin} from './editorial_manager_login.mjs';
 
 import {runReader} from './reader_worker.mjs';
 let context, page, cookieHandlersReady=false;
 async function read(input) {
-const baseNumber = value => String(value || '').replace(/(?:\.R|R)\d+$/i, '');
-const key = value => String(value || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
-const wanted = row => input.tracked.some(paper => paper.number
-  ? baseNumber(paper.number) === baseNumber(row.number) : key(paper.title_en) === key(row.title_en));
 let stage = 'browser';
 
 try {
@@ -36,8 +32,9 @@ try {
     cookieHandlersReady=true;
   }
   stage = 'login';
-  await page.goto(input.login_url, {waitUntil:'domcontentloaded'});
-  const content = () => page.frameLocator('iframe#content');
+  const authenticated = await editorialManagerScope(page,'table',0) || await editorialManagerScope(page,'author',0);
+  if (authenticated) await openEditorialManagerAuthorMenu(page);
+  else await page.goto(input.login_url, {waitUntil:'domcontentloaded'});
   const dismissCookies = async () => {
     for (const frame of page.frames()) {
       const accept = frame.locator('#onetrust-accept-btn-handler');
@@ -47,56 +44,20 @@ try {
     }
   };
   await ensureEditorialManagerLogin(page, input, {dismissCookies, onStage: value => {stage = value;}});
-  const collected = new Map();
-  const collectRows = async (queueName = '') => {
-    const rows = await readEditorialManagerTable(content(),queueName);
-    for (const row of rows.filter(wanted)) {
-      if (!row.number || !row.title_en || !row.raw_status) throw new Error('unrecognized_table');
-      collected.set(row.number,row);
-    }
-  };
-  const complete = () => input.tracked.every(paper=>[...collected.values()].some(row=>paper.number
-    ? baseNumber(row.number) === baseNumber(paper.number) : key(row.title_en) === key(paper.title_en)));
-  // A restored session can land directly on the freshly loaded author queue.
-  stage = 'read';
-  await content().locator('#datatable').waitFor({state:'visible',timeout:1200}).catch(error=>{if(error.name!=='TimeoutError')throw error;});
-  if(await content().locator('#datatable').isVisible()) await collectRows();
-  if(!complete()) {
-  stage = 'author';
-  await dismissCookies();
-  if (!await content().getByRole('heading', {name:'Author Main Menu', exact:true}).first().isVisible())
-    await page.locator('#MainMenu').click();
-  await content().getByRole('heading', {name:'Author Main Menu', exact:true}).first().waitFor({state:'visible'});
-  const queueNames = ['Submissions Being Processed', 'Revisions Being Processed',
-    'Submissions Needing Revision', 'Submissions with a Decision', 'Submissions with Production Completed'];
-  const available = [];
-  for (const name of queueNames) {
-    if (await content().getByRole('link', {name, exact:true}).count()) available.push(name);
-  }
-  for (const name of available) {
-    await content().getByRole('link', {name, exact:true}).click();
-    await content().locator('#datatable').waitFor({state:'visible'});
-    stage = 'read';
-    await expandEditorialManagerPage(content());
-    await collectRows(name);
-    if (complete()) break;
-    await page.locator('#MainMenu').click();
-    await content().getByRole('heading', {name:'Author Main Menu', exact:true}).first().waitFor({state:'visible'});
-  }
-  }
-  process.stdout.write(JSON.stringify({ok:true, rows:[...collected.values()]})+'\n');
+  const rows = await readEditorialManagerQueues(page,input,{onStage:value=>{stage=value;}});
+  process.stdout.write(JSON.stringify({ok:true,rows})+'\n');
 } catch (error) {
   let code = stage === 'browser' ? 'browser_unavailable' : ['login','credentials','signed-in'].includes(stage) ? 'login_incomplete' : 'read_incomplete';
   if (['unsupported_journal','unrecognized_table'].includes(error.message)) code = error.message;
   if (page) {
-    const diagnostic = {stage,error:error.name,title:await page.title().catch(()=> '')};
+    const diagnostic = {stage,error:error.name,message:error.message.split('\n')[0],title:await page.title().catch(()=> '')};
     if (/请稍候|Just a moment/i.test(diagnostic.title)) code = 'verification_required';
     await writeFile(input.profile_dir+'/last-read-error.json',JSON.stringify(diagnostic),{mode:0o600});
     for (const frame of page.frames()) {
       const password = frame.locator('input[type="password"]');
       if (await password.isVisible().catch(()=>false)) await password.fill('').catch(()=>{});
     }
-    await page.screenshot({path:input.profile_dir+'/last-read-error.png'}).catch(()=>{});
+    await page.screenshot({path:input.profile_dir+'/last-read-error.png',timeout:3000}).catch(()=>{});
   }
   process.stdout.write(JSON.stringify({ok:false,code})+'\n');
   if(!input.keep_browser) process.exitCode = 1;

@@ -3,6 +3,7 @@
 import {mkdir, chmod, writeFile} from 'node:fs/promises';
 import {openReaderContext,closeReaderContext} from './reader_context.mjs';
 import {isScholarOneUrl} from './portal_urls.mjs';
+import {ensureScholarOneLogin,scholarOneAuthorLink} from './scholarone_login.mjs';
 
 import {runReader} from './reader_worker.mjs';
 let context, page, cookieHandlersReady=false;
@@ -13,6 +14,9 @@ const wanted = row => input.tracked.some(paper => paper.number
   ? baseNumber(paper.number) === baseNumber(row.number) : key(paper.title_en) === key(row.title_en));
 let stage = 'browser';
 let loginMessage = '';
+const started = Date.now(), timings = [];
+const setStage = value => { stage = value; timings.push({stage, ms: Date.now() - started}); };
+const saveTiming = async code => writeFile(input.profile_dir + '/last-read-timing.json',JSON.stringify({code,elapsed_ms:Date.now()-started,timings}),{mode:0o600}).catch(()=>{});
 
 try {
   if (!isScholarOneUrl(input.login_url)) {
@@ -29,6 +33,7 @@ try {
     timeout: 30000
   });
     context.on('close',()=>{context=undefined;page=undefined;cookieHandlersReady=false;});
+
   }
   page = context.pages()[0] || await context.newPage();
   page.removeAllListeners('dialog');
@@ -38,44 +43,37 @@ try {
   });
   page.setDefaultTimeout(20000);
   page.setDefaultNavigationTimeout(40000);
-  stage = 'login';
-  await page.goto(input.login_url, {waitUntil: 'domcontentloaded'});
+  setStage('login');
+  // Wait only for the entry response. The login helper waits for the actual
+  // form and handlers, while a stalled connection can retry promptly.
+  if (!await scholarOneAuthorLink(page).isVisible())
+    await page.goto(input.login_url, {waitUntil:'commit',timeout:15000});
   const rejectCookies = page.locator('#onetrust-reject-all-handler');
   if(!cookieHandlersReady) {await page.addLocatorHandler(rejectCookies,async()=>{await rejectCookies.click();});cookieHandlersReady=true;}
   if (await rejectCookies.isVisible()) await rejectCookies.click();
-  const authorLink = () => page.locator('a').filter({hasText: /^\s*Author\s*$/});
-  await Promise.race([
-    page.locator('#USERID').waitFor({state: 'visible', timeout: input.interactive ? 120000 : 30000}),
-    authorLink().first().waitFor({state: 'visible', timeout: input.interactive ? 120000 : 30000})
-  ]);
-  if (await page.locator('#USERID').isVisible()) {
-    stage = 'credentials';
-    await page.locator('#USERID').fill(input.username);
-    await page.locator('#PASSWORD').fill(input.password);
-    input.password = '';
-    await page.locator('#logInButton').click();
-    stage = 'signed-in';
-    await authorLink().first().waitFor({state: 'visible', timeout: input.interactive ? 120000 : 30000});
-  }
-  input.password = '';
+  await ensureScholarOneLogin(page,input,{onStage:setStage,loginMessage:()=>loginMessage});
   if (await rejectCookies.isVisible()) await rejectCookies.click();
-  stage = 'author';
-  await authorLink().first().click();
+  setStage('author');
+  // Author requests a fresh dashboard through the site's own navigation. Browser
+  // reload would repeat the previous POST and trigger a resubmission dialog.
+  await scholarOneAuthorLink(page).click();
   await page.locator('#authorDashboardQueue').waitFor({state: 'visible'});
+  setStage('author-ready');
   const collected = new Map();
+  const complete = () => input.tracked.every(paper => [...collected.values()].some(row => paper.number
+    ? baseNumber(row.number) === baseNumber(paper.number) : key(row.title_en) === key(paper.title_en)));
   const queues = ['Submitted Manuscripts', 'Manuscripts with Decisions', 'Manuscripts I Have Co-Authored'];
   for (const queue of queues) {
     // The site can remember a different queue from the previous session.
     const link = page.getByRole('link', {name: queue, exact: false});
     if (!await link.count()) continue;
-    await link.first().click();
+    // Author already fetched a fresh dashboard. Do not request its selected queue again.
+    if (!await page.getByRole('heading', {name: queue, exact: true}).isVisible()) await link.first().click();
     await page.getByRole('heading', {name: queue, exact: true}).waitFor({state: 'visible'});
     await page.locator('#authorDashboardQueue').waitFor({state: 'visible'});
-    stage = 'read';
-    const pageSize = page.locator('select[name="authorDashboardQueue_length"]').first();
+    setStage('read');
     await page.locator('#authorDashboardQueue_wrapper').waitFor({state:'visible'});
     await page.locator('#authorDashboardQueue_processing').waitFor({state:'hidden'});
-    if (await pageSize.isVisible()) await pageSize.selectOption('50');
     while (true) {
     const rows = await page.locator('#authorDashboardQueue').evaluate(table =>
       [...table.querySelectorAll(':scope > tbody > tr[id^="queue_"]')].map(row => {
@@ -97,31 +95,39 @@ try {
       if (!row.number || !row.title_en || !row.raw_status) throw new Error('unrecognized_table');
       collected.set(row.number, row);
     }
+    if (complete()) break;
     const next = page.locator('#authorDashboardQueue_next');
     if (!await next.isVisible() || /disabled/.test(await next.getAttribute('class') || '')) break;
+    const previousPage = await page.locator('#authorDashboardQueue tbody').textContent();
     await next.click();
+    await page.waitForFunction(previous => {
+      const body = document.querySelector('#authorDashboardQueue tbody');
+      return body?.querySelector('tr[id^="queue_"]') && body.textContent !== previous;
+    }, previousPage);
+    await page.locator('#authorDashboardQueue_processing').waitFor({state:'hidden'});
     }
-    const found = [...collected.values()];
-    if (input.tracked.every(paper => found.some(row => paper.number
-      ? baseNumber(row.number) === baseNumber(paper.number) : key(row.title_en) === key(paper.title_en)))) break;
+    if (complete()) break;
   }
+  await saveTiming('ok');
   process.stdout.write(JSON.stringify({ok: true, rows: [...collected.values()]})+'\n');
 } catch (error) {
   let code = ['login','credentials','signed-in'].includes(stage) ? 'login_incomplete' : stage === 'browser' ? 'browser_unavailable' : 'read_incomplete';
-  if (['unsupported_journal', 'unrecognized_table'].includes(error.message)) code = error.message;
+  if (error.name === 'TimeoutError' && /^page\.goto:/.test(error.message)) code = 'site_unavailable';
+  if (['unsupported_journal', 'unrecognized_table', 'verification_required', 'verification_pending', 'credentials_rejected', 'account_unavailable', 'login_incomplete'].includes(error.message)) code = error.message;
   if (page) {
     if (await page.getByText(/Incorrect User ID or Password/i).first().isVisible().catch(() => false)) {
       loginMessage = 'Incorrect User ID or Password';
     }
-    const diagnostic = {stage, error: error.name, title: await page.title().catch(() => ''),login_message:loginMessage};
+    const diagnostic = {stage, error: error.name, message:error.message.split('\n')[0], title: await page.title().catch(() => ''),login_message:loginMessage,timings};
     if(/password|user.?id|username/i.test(loginMessage) && /incorrect|invalid|not match/i.test(loginMessage)) code='credentials_rejected';
     if(/locked|disabled|suspend/i.test(loginMessage)) code='account_unavailable';
-    if (/请稍候|Just a moment/i.test(diagnostic.title)) code = 'verification_required';
+    if (code !== 'site_unavailable' && /请稍候|Just a moment/i.test(diagnostic.title)) code = 'verification_pending';
     await writeFile(input.profile_dir + '/last-read-error.json', JSON.stringify(diagnostic), {mode:0o600});
     // Hide any credentials before keeping a local failure preview for troubleshooting.
-    if (await page.locator('#PASSWORD').isVisible()) await page.locator('#PASSWORD').fill('').catch(() => {});
-    await page.screenshot({path: input.profile_dir + '/last-read-error.png'}).catch(() => {});
+    if (await page.locator('#PASSWORD').isVisible()) await page.locator('#PASSWORD').fill('',{timeout:1000}).catch(() => {});
+    await page.screenshot({path: input.profile_dir + '/last-read-error.png',timeout:3000}).catch(() => {});
   }
+  await saveTiming(code);
   process.stdout.write(JSON.stringify({ok: false, code})+'\n');
   if(!input.keep_browser) process.exitCode = 1;
 } finally {

@@ -38,6 +38,8 @@ DB = DATA / 'paperdesk.sqlite3'
 HELPER = credential_store.helper_path()
 TOKEN = os.environ.get('PAPERDESK_SESSION_TOKEN') or secrets.token_urlsafe(32)
 SYNC_LOCK = threading.Lock()
+SYNC_PROGRESS_LOCK = threading.Lock()
+SYNC_PROGRESS = None
 METRICS_QUEUE_LOCK = threading.Lock()
 METRICS_PENDING = set()
 METRICS_ACTIVE = set()
@@ -45,7 +47,7 @@ METRICS_RUNNING = False
 STATUSES = {'submitted': '已投稿', 'editor': '编辑处理中', 'review': '审稿中',
             'decision': '等待决定', 'revision': '待返修', 'accepted': '已录用',
             'rejected': '已拒稿', 'withdrawn': '已撤稿', 'unknown': '待确认'}
-# Match the overview's 审稿中 group; revision and completed records retain their history.
+# A revision request pauses portal checks until the author marks it resubmitted.
 REFRESH_STATUSES = frozenset(('submitted', 'editor', 'review', 'decision', 'unknown'))
 
 
@@ -138,6 +140,26 @@ def initialize():
                     (row['manuscript_id'],row['happened_at'])).fetchone()
                 if following and following['old_status']=='rejected':
                     con.execute("UPDATE events SET old_status='revision' WHERE id=?", (following['id'],))
+        # Repair website observations that confused a submitted revision with a revision request.
+        for row in con.execute("SELECT id,raw_status FROM manuscripts WHERE status='revision' AND source='website'").fetchall():
+            if portal_sync.is_revision_submitted(row['raw_status']):
+                con.execute("UPDATE manuscripts SET status='submitted' WHERE id=?", (row['id'],))
+        for row in con.execute("SELECT * FROM events WHERE new_status='revision' AND source='website'").fetchall():
+            if portal_sync.is_revision_submitted(row['raw_status']):
+                con.execute("UPDATE events SET new_status='submitted' WHERE id=?", (row['id'],))
+                following = con.execute('''SELECT id,old_status FROM events WHERE manuscript_id=?
+                    AND happened_at>? ORDER BY happened_at LIMIT 1''',
+                    (row['manuscript_id'],row['happened_at'])).fetchone()
+                if following and following['old_status']=='revision':
+                    con.execute("UPDATE events SET old_status='submitted' WHERE id=?", (following['id'],))
+        # Recover explicit dates already captured in website status text.
+        for row in con.execute("SELECT id,status,raw_status,status_date,due_date FROM manuscripts WHERE source='website'").fetchall():
+            metadata = portal_sync.status_metadata(row['raw_status'])
+            status_date = row['status_date'] or metadata['status_date']
+            due_date = metadata['due_date'] if row['status'] == 'revision' and metadata['due_date'] else row['due_date']
+            if (status_date, due_date) != (row['status_date'], row['due_date']):
+                con.execute('UPDATE manuscripts SET status_date=?,due_date=? WHERE id=?',
+                            (status_date, due_date, row['id']))
         con.commit()
         con.execute('PRAGMA foreign_keys=ON')
     private_mode(DB, 0o600)
@@ -178,6 +200,10 @@ def save_password(account_id, password, label):
 
 
 def state():
+    # Progress only announces records already committed by the reader. Capture it
+    # before reading those records so the counter cannot get ahead of this snapshot.
+    with SYNC_PROGRESS_LOCK:
+        progress = SYNC_PROGRESS
     with connect() as con:
         result = {name: [dict(row) for row in con.execute('SELECT * FROM ' + name)]
                   for name in ('journals', 'accounts', 'manuscripts', 'events')}
@@ -214,9 +240,10 @@ def state():
         result['journal_metric_sync'][journal['id']] = {
             'pending':journal['id'] in pending, 'last_checked_at':check.get('last_success_at'),
             'error':check.get('error','')}
-    result.update(token=TOKEN, keychain_ready=credential_store.ready(), version='1.1', profile=PROFILE.state(),
+    result.update(token=TOKEN, keychain_ready=credential_store.ready(), version='1.2', profile=PROFILE.state(),
                   auto_refresh=SCHEDULE.state(), sync_in_progress=SYNC_LOCK.locked(),
                   appearance=APPEARANCE.state())
+    result['sync_progress'] = progress
     ATTENTION.enrich(result)
     return result
 
@@ -567,9 +594,10 @@ def refresh_account(account, journal, tracked, interactive=False):
                 continue
             row = match['match']
             dates = []
-            for key in ('submitted_at', 'status_date'):
+            metadata = portal_sync.status_metadata(row['raw_status'])
+            for key in ('submitted_at', 'status_date', 'due_date'):
                 try:
-                    dates.append(portal_sync.submission_date(row.get(key, '')))
+                    dates.append(portal_sync.submission_date(row.get(key) or metadata.get(key, '')))
                 except portal_sync.PortalError:
                     dates.append(None)
                     unknown_dates += 1
@@ -578,17 +606,24 @@ def refresh_account(account, journal, tracked, interactive=False):
             error = '；'.join(filter(None, (error, f'{unknown_dates} 项网站日期暂未识别；可识别的稿件信息已同步')))
         stamp = now()
         with connect() as con:
-            for paper_id, row, submitted, status_date in observations:
+            for paper_id, row, submitted, status_date, due_date in observations:
                 old = con.execute('SELECT * FROM manuscripts WHERE id=? AND account_id=?', (paper_id, account_id)).fetchone()
                 if not old:
                     continue
                 raw = row['raw_status']
                 status = portal_sync.normalize_status(raw, journal['platform'])
-                changed = old['status'] != status or old['raw_status'] != raw
-                con.execute('''UPDATE manuscripts SET number=?,status=?,raw_status=?,system_submitted_at=?,
-                    last_success=?,source='website',recorded_at=?,status_date=? WHERE id=?''',
-                    (row['number'], status, raw, submitted or old['system_submitted_at'], stamp, stamp,
-                     status_date or ('' if changed else old['status_date']), paper_id))
+                changed = portal_sync.status_identity(old['status'], old['raw_status']) != portal_sync.status_identity(status, raw)
+                saved_status_date = status_date or ('' if changed else old['status_date'])
+                saved_due_date = old['due_date']
+                if status == 'revision':
+                    if due_date:
+                        saved_due_date = due_date
+                    elif changed:
+                        saved_due_date = ''
+                con.execute("""UPDATE manuscripts SET number=?,status=?,raw_status=?,system_submitted_at=?,
+                    last_success=?,source='website',recorded_at=?,status_date=?,due_date=? WHERE id=?""",
+                    (row['number'] or None, status, raw, submitted or old['system_submitted_at'], stamp, stamp,
+                     saved_status_date, saved_due_date, paper_id))
                 if changed:
                     event_id = str(uuid4())
                     con.execute('INSERT INTO events VALUES (?,?,?,?,?,?,?)',
@@ -610,13 +645,8 @@ def refresh_account(account, journal, tracked, interactive=False):
     return {'checked_ids': checked_ids, 'updated': updated, 'error': error}
 
 
-def refresh_journal_accounts(jobs, interactive=False):
-    # Keep the same portal's login sequence while other journals run concurrently.
-    return {account['id']: refresh_account(account, journal, tracked, interactive)
-            for account, journal, tracked in jobs}
-
-
 def refresh(body, lock_held=False):
+    global SYNC_PROGRESS
     started = monotonic()
     if not lock_held and not SYNC_LOCK.acquire(blocking=False):
         raise ValueError('已有检查正在进行，请稍候')
@@ -635,28 +665,37 @@ def refresh(body, lock_held=False):
                     and (not account_identifier or p['account_id'] == account_identifier)]
         if not selected:
             return {'ok': True, 'checked': 0, 'updated': 0, 'issues': [],
-                    'message': '当前没有需要刷新的审稿中稿件' if papers else '请先添加要跟踪的论文'}
+                    'message': '当前没有需要刷新的进行中稿件' if papers else '请先添加要跟踪的论文'}
         if not identifier and not account_identifier:
             queue_journal_metrics()
         checked_ids, issues, updated = set(), [], 0
         account_ids = list(dict.fromkeys(p['account_id'] for p in selected))
-        groups = {}
-        for account_id in account_ids:
-            account = accounts[account_id]
-            tracked = [p for p in selected if p['account_id'] == account_id]
-            groups.setdefault(account['journal_id'], []).append((account, journals[account['journal_id']], tracked))
-        outcomes = {}
-        # Each account owns a separate browser profile; the outer lock prevents overlapping runs.
-        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            futures = [pool.submit(refresh_journal_accounts, jobs, interactive) for jobs in groups.values()]
+        selected_ids = [p['id'] for p in selected]
+        completed_accounts = []
+        def publish_progress():
+            global SYNC_PROGRESS
+            with SYNC_PROGRESS_LOCK:
+                SYNC_PROGRESS = {'total':len(selected), 'checked':len(checked_ids),
+                    'selected_ids':selected_ids, 'checked_ids':sorted(checked_ids),
+                    'completed_accounts':list(completed_accounts), 'issues':list(issues)}
+        publish_progress()
+        # Profiles and credentials belong to individual accounts, including accounts
+        # at the same journal. Publish each result as soon as it has been saved.
+        with ThreadPoolExecutor(max_workers=len(account_ids)) as pool:
+            futures = {pool.submit(refresh_account, accounts[account_id],
+                journals[accounts[account_id]['journal_id']],
+                [p for p in selected if p['account_id'] == account_id], interactive):account_id
+                for account_id in account_ids}
             for future in as_completed(futures):
-                outcomes.update(future.result())
-        for account_id in account_ids:
-            outcome = outcomes[account_id]
-            checked_ids.update(outcome['checked_ids'])
-            updated += outcome['updated']
-            if outcome['error']:
-                issues.append({'account_id': account_id, 'message': outcome['error']})
+                account_id = futures[future]
+                outcome = future.result()
+                checked_ids.update(outcome['checked_ids'])
+                updated += outcome['updated']
+                completed_accounts.append(account_id)
+                if outcome['error']:
+                    issues.append({'account_id': account_id, 'message': outcome['error']})
+                publish_progress()
+        issues.sort(key=lambda issue:account_ids.index(issue['account_id']))
         with connect() as con:
             # A decision received in this run may move a paper out of the refresh group.
             eligible_ids = {p['id'] for p in eligible}
@@ -664,12 +703,17 @@ def refresh(body, lock_held=False):
                 con.execute('UPDATE sync_state SET last_checked_at=? WHERE id=1', (now(),))
         message = f'已从期刊系统读取 {len(checked_ids)} 篇稿件'
         if issues:
-            message += '。' + issues[0]['message']
+            message = f'本轮 {len(selected)} 篇：已读取 {len(checked_ids)} 篇，{len(selected)-len(checked_ids)} 篇未完成'
+            failed_account = accounts[issues[0]['account_id']]
+            journal_label = journals[failed_account['journal_id']]['abbreviation']
+            message += '。' + journal_label + '：' + issues[0]['message']
         seconds = round(monotonic() - started, 1)
         message += f' · 耗时 {seconds:g} 秒'
         return {'ok': True, 'checked': len(checked_ids), 'updated': updated, 'issues': issues,
                 'message': message, 'duration_seconds': seconds}
     finally:
+        with SYNC_PROGRESS_LOCK:
+            SYNC_PROGRESS = None
         if not lock_held:
             SYNC_LOCK.release()
 

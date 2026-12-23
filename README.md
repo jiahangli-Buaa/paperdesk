@@ -24,11 +24,11 @@ Paperdesk 把多个期刊账号下的稿件、审稿进度、返修期限和状�
 
 ## 下载软件
 
-当前版本：**1.1**。
+Mac 最新版为 **1.2**，Windows 最新版为 **1.1**。Mac 1.1 用户请从下表下载新版，退出旧版后覆盖安装，已有稿件和设置会保留。
 
 | 平台 | 下载 | 系统要求 |
 | --- | --- | --- |
-| Apple Silicon Mac 离线安装包 | [Paperdesk-1.1-Mac.dmg](https://github.com/jiahangli-Buaa/paperdesk/releases/download/v1.1/Paperdesk-1.1-Mac.dmg) | macOS 14 及以上 |
+| Apple Silicon Mac 离线安装包 | [Paperdesk-1.2-Mac.dmg](https://github.com/jiahangli-Buaa/paperdesk/releases/download/v1.2/Paperdesk-1.2-Mac.dmg) | macOS 14 及以上 |
 | Windows 离线安装包 | [Paperdesk-1.1-Windows-Offline.exe](https://github.com/jiahangli-Buaa/paperdesk/releases/download/v1.1/Paperdesk-1.1-Windows-Offline.exe) | Windows 11 x64，Intel／AMD 64 位 |
 
 Mac 和 Windows 均提供完整离线安装包，已包含投稿读取所需的浏览器组件，安装和首次打开无需下载组件，也无需另外安装 Python 或 Node.js。读取期刊网站的投稿状态仍需联网。

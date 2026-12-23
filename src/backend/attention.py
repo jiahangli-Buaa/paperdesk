@@ -2,6 +2,7 @@
 import json
 from datetime import date, datetime
 from refresh_schedule import BEIJING
+from portal_sync import status_identity
 
 
 DEFAULTS = {'deadline_reminders': True, 'status_desktop': False, 'deadline_desktop': False}
@@ -92,16 +93,22 @@ class Attention:
         # Event order also preserves second-level ties from the original insert order.
         ordered = sorted(result['events'], key=lambda e: e['happened_at'])
         previous = {}
+        first_observed = {}
         for event in ordered:
             prior = previous.get(event['manuscript_id'])
             if prior:
                 event.update(old_status_label=prior['new_status_label'], old_raw_status=prior['raw_status'])
+            identity = status_identity(event['new_status'], event['raw_status'])
+            if not prior or status_identity(prior['new_status'], prior['raw_status']) != identity:
+                first_observed[event['manuscript_id']] = (identity, event['happened_at'])
             previous[event['manuscript_id']] = event
         for paper in papers.values():
             paper['submitted_days'] = self.elapsed(paper['system_submitted_at'], today)
-            paper['status_started_at'] = paper['status_date'] or paper['system_submitted_at']
+            observed = first_observed.get(paper['id'])
+            observed_at = observed[1] if observed and observed[0] == status_identity(paper['status'], paper['raw_status']) else ''
+            paper['status_started_at'] = paper['status_date'] or observed_at or paper['system_submitted_at']
             paper['status_days'] = self.elapsed(paper['status_started_at'], today)
-            paper['status_days_source'] = 'status_date' if paper['status_date'] else 'submission_date'
+            paper['status_days_source'] = 'status_date' if paper['status_date'] else 'observed_at' if observed_at else 'submission_date'
             paper['due_days'] = (date.fromisoformat(paper['due_date']) - today).days if paper['due_date'] else None
             paper['unread_changes'] = []
             paper['deadline_alerts'] = []

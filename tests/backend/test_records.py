@@ -44,7 +44,9 @@ class RecordsTest(unittest.TestCase):
         with patch.object(self.app, 'queue_journal_metrics') as metrics, patch.object(
                 self.app.portal_sync, 'read_account', return_value=[{
                     'number': 'AUTO-01', 'title_en': 'Scheduled paper', 'raw_status': 'Under Review',
-                    'submitted_at': '2026-09-01', 'status_date': ''}]) as reader:
+                    'submitted_at': '2026-09-01', 'status_date': ''}, {
+                    'number': 'AUTO-PAUSED', 'title_en': 'Revision paper', 'raw_status': 'Major Revision',
+                    'submitted_at': '2026-09-01', 'due_date': '2026-11-29'}]) as reader:
             self.assertTrue(self.app.SCHEDULE.tick())
             metrics.assert_called_once_with()
             reader.assert_called_once()
@@ -58,7 +60,8 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(state['auto_refresh']['last_result']['checked'], 1)
         self.assertFalse(state['sync_in_progress'])
         self.assertTrue(state['last_checked_at'])
-        self.assertTrue(all(p['last_success'] is None for p in state['manuscripts'] if p['id'] in (paused, closed)))
+        self.assertTrue(all(p['last_success'] is None for p in state['manuscripts'] if p['id'] == closed))
+        self.assertIsNone(next(p for p in state['manuscripts'] if p['id'] == paused)['last_success'])
 
     def test_tac_routes_pin_account_to_papercept_with_isolated_session(self):
         from types import SimpleNamespace
@@ -269,14 +272,8 @@ class RecordsTest(unittest.TestCase):
             title_en='CEP Test Paper',status='revision',raw_status='Revision Requested',
             due_date='2026-10-26',status_date='2026-09-26')
         identifier=self.app.manuscript_save(body)['id']
-        # A pending revision is preserved until the user resumes the review workflow.
-        before=self.app.state()['manuscripts']
-        with patch.object(self.app.portal_sync,'read_account') as reader:
-            self.assertEqual(self.app.refresh({'manuscript_id':identifier})['checked'],0)
-            reader.assert_not_called()
-        self.assertEqual(self.app.state()['manuscripts'],before)
-        body.update(status='review',raw_status='Under Review')
-        self.app.manuscript_save(body,identifier)
+        # Marking the revision submitted resumes checks while preserving its recorded deadline.
+        self.app.manuscript_save(dict(body,status='submitted'),identifier)
         rows=[dict(number='CONENGPRAC-TEST-1R1',title_en='CEP Test Paper',raw_status='Under Review',
                    submitted_at='Aug 9 2026 3:27AM',status_date='Sep 30 2026 5:08PM')]
         with patch.object(self.app.portal_sync,'read_account',return_value=rows):
@@ -435,6 +432,30 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(self.app.state()['manuscripts'][0]['first_author'],'Jiahang Li')
         self.assertIsNone(self.app.state()['last_checked_at'])
 
+    def test_unnumbered_submissions_sync_dates_then_receive_numbers(self):
+        account = self.account('new-submissions')
+        titles = ('New CJA manuscript', 'Second new manuscript')
+        ids = [self.app.manuscript_save(self.paper(account, '', title_en=title))['id'] for title in titles]
+        portal = [dict(number='', title_en=title, raw_status='Submitted to Journal',
+                       submitted_at='Oct 07, 2026', status_date='Oct 07, 2026') for title in titles]
+        with patch.object(self.app.portal_sync, 'read_account', return_value=portal):
+            result = self.app.refresh({'account_id': account})
+        self.assertEqual(result['checked'], 2)
+        self.assertEqual(result['issues'], [])
+        papers = {p['id']: p for p in self.app.state()['manuscripts']}
+        for identifier in ids:
+            self.assertIsNone(papers[identifier]['number'])
+            self.assertEqual(papers[identifier]['system_submitted_at'], '2026-10-07')
+            self.assertEqual(papers[identifier]['status_date'], '2026-10-07')
+            self.assertEqual(papers[identifier]['raw_status'], 'Submitted to Journal')
+            self.assertEqual(papers[identifier]['source'], 'website')
+        portal[0]['number'] = 'CJA-TEST-001'
+        with patch.object(self.app.portal_sync, 'read_account', return_value=portal):
+            self.assertEqual(self.app.refresh({'account_id': account})['checked'], 2)
+        papers = {p['id']: p for p in self.app.state()['manuscripts']}
+        self.assertEqual(papers[ids[0]]['number'], 'CJA-TEST-001')
+        self.assertIsNone(papers[ids[1]]['number'])
+
     def test_system_submission_date_is_separate_from_manual_dates(self):
         account=self.account('date-test-account')
         body=self.paper(account,'DATE-01',submitted_at='2026-08-01')
@@ -531,6 +552,7 @@ class RecordsTest(unittest.TestCase):
         with patch.object(self.app.portal_sync,'read_account',side_effect=read):
             result=self.app.refresh({})
         self.assertEqual(result['checked'],1)
+        self.assertIn('SCIS：测试账号不可用',result['message'])
         self.assertIsNone(self.app.state()['last_checked_at'])
         self.assertTrue(next(a for a in self.app.state()['accounts'] if a['id']==b)['last_checked_at'])
 
@@ -547,21 +569,18 @@ class RecordsTest(unittest.TestCase):
         for i, account in enumerate(accounts):
             expected[account] = [self.app.manuscript_save(self.paper(account, f'PAR-{i}-{j}',
                 title_en=f'Parallel {i} {j}', status='review'))['id'] for j in range(2 if i == 2 else 1)]
-        barrier = threading.Barrier(5, timeout=3)
+        barrier = threading.Barrier(len(accounts), timeout=3)
         guard = threading.Lock()
-        active, peak, seen, journal_active = 0, 0, [], {}
+        active, peak, seen = 0, 0, []
         def read(account, journal, tracked, data):
             nonlocal active, peak
             with guard:
                 active += 1
                 peak = max(peak, active)
                 seen.append(account['id'])
-                journal_active[journal['id']] = journal_active.get(journal['id'], 0) + 1
-                self.assertEqual(journal_active[journal['id']], 1, 'Same journal accounts log in sequentially')
             try:
                 self.assertEqual([p['id'] for p in tracked], expected[account['id']])
-                if account['id'] in accounts[:5]:
-                    barrier.wait()
+                barrier.wait()
                 if account['id'] == accounts[0]:
                     raise self.app.portal_sync.PortalError('单个账号读取失败')
                 return [dict(number=p['number'], title_en=p['title_en'], raw_status='Under Review',
@@ -569,10 +588,9 @@ class RecordsTest(unittest.TestCase):
             finally:
                 with guard:
                     active -= 1
-                    journal_active[journal['id']] -= 1
         with patch.object(self.app.portal_sync, 'read_account', side_effect=read):
             result = self.app.refresh({})
-        self.assertEqual(peak, 5)
+        self.assertEqual(peak, len(accounts), 'Separate accounts at the same journal do not wait for each other')
         self.assertCountEqual(seen, accounts)
         self.assertEqual(result['checked'], 6)
         self.assertEqual(result['issues'], [{'account_id': accounts[0], 'message': '单个账号读取失败'}])
@@ -583,7 +601,42 @@ class RecordsTest(unittest.TestCase):
             self.assertEqual(paper['source'], 'manual' if paper['account_id'] == accounts[0] else 'website')
             self.assertEqual(paper['title_en'], f"Parallel {accounts.index(paper['account_id'])} {paper['number'].split('-')[-1]}")
 
-    def test_refresh_only_overview_review_group_and_preserves_other_records(self):
+    def test_fast_result_and_progress_are_visible_before_slow_account_finishes(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        fast, slow = self.account('fast'), self.account('slow')
+        fast_paper = self.app.manuscript_save(self.paper(fast, 'FAST', status='submitted'))['id']
+        slow_paper = self.app.manuscript_save(self.paper(slow, 'SLOW', status='submitted'))['id']
+        release = threading.Event()
+        def read(account, journal, tracked, data):
+            if account['id'] == slow:
+                self.assertTrue(release.wait(5))
+            return [dict(number=p['number'], title_en=p['title_en'], raw_status='Under Review',
+                         submitted_at='2026-09-01') for p in tracked]
+        with patch.object(self.app.portal_sync, 'read_account', side_effect=read), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.app.refresh, {})
+            try:
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    state = self.app.state()
+                    if (state['sync_progress'] or {}).get('checked') == 1:
+                        break
+                    time.sleep(.01)
+                self.assertFalse(future.done())
+                self.assertTrue(state['sync_in_progress'])
+                self.assertEqual(state['sync_progress']['total'], 2)
+                self.assertEqual(state['sync_progress']['checked_ids'], [fast_paper])
+                papers = {p['id']:p for p in state['manuscripts']}
+                self.assertEqual(papers[fast_paper]['status'], 'review')
+                self.assertEqual(papers[slow_paper]['status'], 'submitted')
+                self.assertIsNone(papers[slow_paper]['last_success'])
+            finally:
+                release.set()
+            self.assertEqual(future.result()['checked'], 2)
+        self.assertIsNone(self.app.state()['sync_progress'])
+
+    def test_refresh_skips_revision_and_closed_records(self):
         mixed = self.account('mixed-refresh-account')
         skipped_account = self.account('no-review-account')
         expected = []
@@ -594,8 +647,8 @@ class RecordsTest(unittest.TestCase):
         for status in ('revision', 'accepted', 'rejected', 'withdrawn'):
             skipped.append(self.app.manuscript_save(self.paper(mixed, 'KEEP-' + status,
                 title_en='Keep ' + status, status=status))['id'])
-        skipped.append(self.app.manuscript_save(self.paper(skipped_account, 'KEEP-RESUBMIT',
-            title_en='Keep resubmission', status='revision', raw_status='Reject and Resubmit'))['id'])
+        skipped.append(self.app.manuscript_save(self.paper(skipped_account, 'KEEP-CLOSED',
+            title_en='Keep closed', status='rejected', raw_status='Reject'))['id'])
         with self.app.connect() as con:
             before = {r['id']: dict(r) for r in con.execute('SELECT * FROM manuscripts') if r['id'] in skipped}
             events_before = [dict(r) for r in con.execute('SELECT * FROM events') if r['manuscript_id'] in skipped]
@@ -621,7 +674,7 @@ class RecordsTest(unittest.TestCase):
 
     def test_non_review_refresh_requests_do_not_log_into_portals(self):
         account = self.account('skip-refresh-account')
-        identifier = self.app.manuscript_save(self.paper(account, 'KEEP-REJECT', status='rejected'))['id']
+        identifier = self.app.manuscript_save(self.paper(account, 'KEEP-REVISION', status='revision'))['id']
         with patch.object(self.app.portal_sync, 'read_account') as reader:
             for body in ({}, {'account_id': account}, {'manuscript_id': identifier}):
                 with self.subTest(body=body):
@@ -674,8 +727,8 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(paper['system_submitted_at'],'2026-01-23')
         self.assertEqual(self.app.tracked_matches(account,rows)[0]['status'],'matched')
 
-    def test_reject_resubmit_is_pending_revision_after_migration_and_skips_refresh(self):
-        raw='Reject with Possibility for Resubmission (09-Sep-2026)'
+    def test_reject_resubmit_is_pending_revision_and_pauses_syncing(self):
+        raw='Reject with the possibility to resubmit (12-Oct-2026) · a resubmission has been started'
         account=self.account('resubmission-account')
         identifier=self.app.manuscript_save(self.paper(account,'TEST-RESUBMIT',
             title_en='Resubmission Test',status='rejected',raw_status=raw))['id']
@@ -694,17 +747,52 @@ class RecordsTest(unittest.TestCase):
         rows=[dict(number='TEST-RESUBMIT',title_en='Resubmission Test',raw_status=raw,
                    submitted_at='05-Aug-2026')]
         with patch.object(self.app.portal_sync,'read_account',return_value=rows) as reader:
-            self.assertEqual(self.app.refresh({'manuscript_id':identifier})['updated'],0)
+            self.assertEqual(self.app.refresh({'manuscript_id':identifier})['checked'],0)
             reader.assert_not_called()
         synced=self.app.state()['manuscripts'][0]
         self.assertEqual(synced['status'],'revision')
         self.assertEqual(synced['status_label'],'拒稿重投')
         self.assertEqual(synced['source'],before['source'])
         self.assertEqual(synced['last_success'],before['last_success'])
-        for raw_value in ('Reject and Resubmit','Reject & Resubmit','拒稿重投'):
+        for raw_value in ('Reject and Resubmit','Reject & Resubmit','拒稿重投',
+                          'Reject with Possibility for Resubmission (09-Sep-2026)',
+                          'Reject with the possibility of resubmission'):
             self.assertEqual(self.app.portal_sync.normalize_status(raw_value),'revision')
         self.assertEqual(self.app.portal_sync.normalize_status('Reject'),'rejected')
         self.assertEqual(self.app.portal_sync.normalize_status('Major Revision'),'revision')
+
+    def test_submitted_revision_is_reclassified_and_resumes_refresh(self):
+        raw = 'Revised Manuscript Submitted'
+        account = self.account('tim-resubmitted')
+        identifier = self.app.manuscript_save(self.paper(account, 'TIM-TEST-1R1',
+            title_en='Revised TIM Paper', status='revision', raw_status=raw,
+            status_date='2026-10-24', due_date='2026-10-24'))['id']
+        pending = self.app.manuscript_save(self.paper(account, 'PENDING-1',
+            status='revision', raw_status='Major Revision'))['id']
+        with self.app.connect() as con:
+            con.execute("UPDATE manuscripts SET source='website',system_submitted_at='2026-08-09',last_success='2026-10-25T10:00:05+08:00' WHERE id=?", (identifier,))
+            con.execute("UPDATE events SET source='website' WHERE manuscript_id=?", (identifier,))
+        before = next(p for p in self.app.state()['manuscripts'] if p['id'] == identifier)
+        self.app.initialize()
+        state = self.app.state()
+        paper = next(p for p in state['manuscripts'] if p['id'] == identifier)
+        self.assertEqual(paper['status'], 'submitted')
+        for key in ('raw_status', 'number', 'system_submitted_at', 'status_date', 'recorded_at', 'last_success', 'source'):
+            self.assertEqual(paper[key], before[key])
+        self.assertEqual(next(p for p in state['manuscripts'] if p['id'] == pending)['status'], 'revision')
+        self.assertEqual(next(e for e in state['events'] if e['manuscript_id'] == identifier)['new_status'], 'submitted')
+        rows = [dict(number='TIM-TEST-1R1', title_en='Revised TIM Paper', raw_status=raw,
+                     submitted_at='Aug 09, 2026', status_date='Oct 24, 2026')]
+        with patch.object(self.app.portal_sync, 'read_account', return_value=rows) as reader:
+            result = self.app.refresh({'manuscript_id': identifier})
+        self.assertEqual(result['checked'], 1)
+        self.assertEqual(result['issues'], [])
+        reader.assert_called_once()
+        self.assertEqual(next(p for p in self.app.state()['manuscripts'] if p['id'] == identifier)['status'], 'submitted')
+        for value in (raw, 'Revision Submitted', '  REVISED  MANUSCRIPT SUBMITTED  '):
+            self.assertEqual(self.app.portal_sync.normalize_status(value), 'submitted')
+        for value in ('Revise', 'Major Revision', 'Minor Revision', 'Submissions Needing Revision', 'Reject and Resubmit'):
+            self.assertEqual(self.app.portal_sync.normalize_status(value), 'revision')
 
     def test_new_journal_status_and_date_formats(self):
         self.assertEqual(self.app.portal_sync.normalize_status('Awaiting Referee Reports'),'review')

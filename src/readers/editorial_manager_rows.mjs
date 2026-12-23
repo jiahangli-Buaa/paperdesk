@@ -6,7 +6,8 @@ const fields = {
   title_en: /^(?:(?:manuscript|submission|article)\s+)?title$/,
   raw_status: /^(?:(?:current|manuscript|submission)\s+)?status$/,
   submitted_at: /^(?:initial date submitted|initial submission date|original submission date|date submitted|submission date|submitted)$/,
-  status_date: /^(?:status date|date of status|date status changed)$/
+  status_date: /^(?:status date|date of status|date status changed|decision date)$/,
+  due_date: /^(?:(?:revision|revised manuscript|submission)\s+)?(?:due date|deadline|due by)$|^date (?:revision )?due$/
 };
 const revisionQueues = new Set(['Submissions Needing Revision', 'Incomplete Revisions', 'Incomplete Submissions Being Revised']);
 
@@ -26,7 +27,7 @@ export function editorialManagerRows(tables, queueName = '') {
       const row = Object.fromEntries(Object.entries(indices).map(([field, index]) =>
         [field, index < 0 ? '' : clean(cells[index])]));
       if (!row.raw_status && revisionQueues.has(queueName)) row.raw_status = queueName;
-      if (row.number && row.title_en && !fields.number.test(label(row.number))) rows.push(row);
+      if (row.title_en && !fields.number.test(label(row.number))) rows.push(row);
     }
   }
   return {recognized, rows};

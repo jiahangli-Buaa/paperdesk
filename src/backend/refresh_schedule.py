@@ -94,7 +94,7 @@ class RefreshSchedule:
                 if result.get('issues'):
                     error = result['issues'][0]['message']
             except Exception:
-                error = '自动刷新未完成，请点击“刷新审稿中”重试'
+                error = '自动刷新未完成，请点击“刷新状态”重试'
             finally:
                 with self.connect() as con:
                     con.execute('''UPDATE refresh_schedule SET last_finished_at=?,last_result=?,last_error=?

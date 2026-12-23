@@ -9,4 +9,12 @@ assert.equal(displayVersion('1.0.0'),'1.0');
 assert.equal(displayVersion('1.1.0'),'1.1');
 assert.throws(()=>releaseFor({format:'paperdesk-updates-v1',version:'2.0.0',downloads:{'windows-x64':'file:///private'}},'windows-x64','1.0.0'));
 assert.equal(releaseFor({format:'paperdesk-updates-v1',version:'1.1',downloads:{'windows-x64':'https://example.test/setup.exe'}},'windows-x64','1.0.0').newer,true);
+const split={format:'paperdesk-updates-v1',version:'1.1',versions:{'macos-arm64':'1.2','windows-x64':'1.1'},
+  downloads:{'macos-arm64':'https://example.test/mac.dmg','windows-x64':'https://example.test/setup.exe'}};
+const mac=releaseFor(split,'macos-arm64','1.1.0');
+assert.equal(mac.newer,true);
+assert.equal(mac.version,'1.2');
+assert.equal(mac.url,split.downloads['macos-arm64']);
+assert.equal(releaseFor(split,'macos-arm64','1.2.0').newer,false);
+assert.equal(releaseFor(split,'windows-x64','1.1.0').newer,false);
 console.log('Version selection and update destinations passed.');
