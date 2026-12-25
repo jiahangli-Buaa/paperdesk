@@ -33,7 +33,7 @@ const badge = (s,label) => `<span class="badge ${esc(s)}">${esc(label || statuse
 const dateText = value => value ? String(value).slice(0,10).replaceAll('-', '.') : '未记录';
 const submissionDate = p => p?.system_submitted_at ? dateText(p.system_submitted_at) : '待同步';
 const shortDate = value => value ? String(value).slice(5,10).replace('-', '.') : '—';
-const timeText = value => value ? new Date(value).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}) : '尚未检查';
+const timeText = value => value ? new Date(value).toLocaleString('zh-CN',{timeZone:live.profile?.timezone,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}) : '尚未检查';
 const safeUrl = url => { try { const u = new URL(url); return u.protocol === 'https:' ? esc(u.href) : '#'; } catch { return '#'; } };
 const nameKey = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s.\-]+/g,'');
 const includesMe = value => {
@@ -115,13 +115,13 @@ async function connectSso(id,interactive=false) {
  finally { refreshing=false;connectingAccount='';render(); }
 }
 function accountReadText(account) {
- if(connectingAccount===account.id)return '正在检查 ORCID 登录…';
+ if(connectingAccount===account.id)return '正在检查 '+ssoName(account)+' 登录…';
+ if(!account.auto_read_supported)return '手动管理 · 不参加自动刷新';
  const papers=live.manuscripts.filter(p=>p.account_id===account.id);
  if(papers.length&&papers.every(p=>!refreshable(p.status)))return papers.some(p=>p.status==='revision')?'返修中 · 暂停自动查询':'稿件已结束 · 暂停自动查询';
  if(account.sync_error)return account.sync_error;
  if(isSsoAccount(account)){const provider=ssoName(account);return account.last_checked_at ? provider+' · 最近读取：'+timeText(account.last_checked_at) : account.last_authenticated_at ? provider+' 已连接 · 添加稿件后后台读取' : account.has_password ? provider+' 密码已由系统保护保存 · 添加稿件后后台读取' : '尚未保存 '+provider+' 密码';}
  if(!account.has_password)return '尚未保存密码';
- if(!account.auto_read_supported)return '密码已由系统保护保存 · 此期刊待接入';
  return account.last_checked_at ? '最近读取：'+timeText(account.last_checked_at) : '密码已由系统保护保存 · 添加稿件后自动读取';
 }
 function eventsFor(id) { return current().events.filter(e => !id || e.manuscript_id === id).reverse().sort((a,b) => b.happened_at.localeCompare(a.happened_at)); }
@@ -129,13 +129,50 @@ function dueDays(p) { return p.due_days ?? null; }
 function dueLabel(p) { const n=dueDays(p);return n===null ? '截止日期未记录' : n<0 ? `已过期 ${-n} 天` : n===0 ? '今天截止' : `剩余 ${n} 天`; }
 const unreadPapers = () => rows().filter(p=>p.unread_changes?.length);
 const statusDaysLabel = p => p.status_days===null||p.status_days===undefined?'':`当前状态持续 ${p.status_days} 天`;
+const syncFor = paper => live.manuscript_sync?.[paper.id] || {};
 function liveReadLabel(p) {
  const progress=live.sync_progress;
- if(!progress?.selected_ids.includes(p.id)) {
-  const error=live.accounts.find(a=>a.id===p.account_id)?.sync_error;
-  return refreshable(p.status)&&error?'读取未完成 · 后续刷新会重试':'';
+ if(progress?.selected_ids.includes(p.id)) {
+  if(progress.checked_ids.includes(p.id))return '本轮已核对';
+  if(!progress.completed_accounts.includes(p.account_id))return '正在读取…';
  }
- return progress.checked_ids.includes(p.id)?'本轮已核对':progress.completed_accounts.includes(p.account_id)?'本轮读取未完成':'正在读取…';
+ if(p.account?.auto_read_supported===false)return '手动管理';
+ const sync=syncFor(p);
+ if(refreshable(p.status)&&sync.error)return sync.error;
+ if(p.pending_revision)return '已修回 · 等待网站确认';
+ if(sync.date_warnings)return sync.date_warnings+' 项日期待核对';
+ return '';
+}
+function readInfo(p) {
+ const label=liveReadLabel(p);
+ if(!label)return '';
+ const retry=refreshable(p.status)&&syncFor(p).error&&!refreshing&&!live.sync_in_progress;
+ return '<div class="paper-meta" role="status">'+esc(label)+'</div>'+
+  (retry?btn('retry-paper','重试此稿','text retry-paper',p.id):'');
+}
+function roundLabel(p) {
+ const suffix=/(?:\.R|(?<=\d)R)(\d+)$/i.exec(p.number||'');
+ if(p.pending_revision)return '已提交修回稿';
+ return suffix&&p.round==='初投'?'第 '+Number(suffix[1])+' 轮修回':p.round;
+}
+function roundHistory(p) {
+ const rounds=Object.entries(p.round_dates||{}).filter(([,dates])=>dates.submitted_at||dates.decision_date||dates.resubmitted_at);
+ if(!rounds.length)return '';
+ return '<div class="drawer-section"><h3>网站轮次记录</h3>'+rounds.map(([number,dates])=>{
+  const items=[dates.submitted_at?'提交 '+dateText(dates.submitted_at):'',dates.decision_date?'决定 '+dateText(dates.decision_date):'',dates.resubmitted_at?'修回 '+dateText(dates.resubmitted_at):''];
+  return '<p class="round-entry"><b>'+esc(number||'尚未分配编号')+'</b> '+esc(items.filter(Boolean).join(' · '))+'</p>';
+ }).join('')+'</div>';
+}
+async function markResubmitted(id) {
+ const paper=live.manuscripts.find(p=>p.id===id);
+ if(paper?.status!=='revision')return;
+ try {
+  await api('/api/manuscripts/'+encodeURIComponent(id),{status:'submitted',record_version:paper.record_version});
+  $('#drawer').close();
+  await load();render();toast('已记录修回，保留上轮决定和期限');
+  if(live.accounts.find(a=>a.id===paper.account_id)?.auto_read_supported&&!refreshing&&!live.sync_in_progress)
+   await runRefresh({manuscript_id:id});
+ }catch(err){await load();render();detail(id);toast(err.message);}
 }
 const submissionDaysLabel = p => p.submitted_days===null||p.submitted_days===undefined?'':`投稿至今 ${p.submitted_days} 天`;
 const transitionLabel = change => `${change.old_label||'已投稿'} → ${change.new_label}`;
@@ -197,7 +234,9 @@ async function deliverDesktop(data) {
 }
 function lastCheckText() {
  const stamp=current().last_checked_at;
- return stamp ? `${dateText(stamp)} ${new Date(stamp).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})}` : '尚未检查';
+ if(!stamp)return '尚未检查';
+ const local=new Intl.DateTimeFormat('zh-CN',{timeZone:live.profile?.timezone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+ return local.format(new Date(stamp)).replaceAll('/', '.');
 }
 
 function scheduleTime(value) {
@@ -287,19 +326,22 @@ function render() {
  <nav aria-label="主导航"><div class="nav-label">工作空间</div>${[['overview','grid','投稿总览',activeCount],['accounts','book','期刊账号',data.journals.length],['history','clock','状态记录',unreadCount||'']].map(([key,i,t,n]) => `<button class="nav-item ${view===key?'active':''}" data-action="nav" data-id="${key}" ${view===key?'aria-current="page"':''}>${icon(i)}<span>${t}</span>${n!==''?`<span class="nav-count ${key==='history'&&unreadCount?'unread-count':''}">${n}</span>`:''}</button>`).join('')}</nav>
  <div class="sidebar-settings"><button class="nav-item" data-action="profile-settings">${icon('users')}<span>个人与数据</span></button><button class="nav-item" data-action="schedule-settings">${icon('settings')}<span>设置</span></button></div></aside>
  <main class="main">
- <div class="content"><div class="page-heading"><div><h1>${titles[view]}</h1>${view==='overview'?'':`<p>${view==='accounts'?'同一期刊可以关联多个账号，每个账号单独管理。':'按时间查看稿件的状态变化与记录来源。'}</p>`}</div><div class="actions">${view==='overview'?`<button class="btn" data-action="refresh" title="查询审稿中的稿件；返修中及已结束稿件跳过" ${reading?'disabled aria-busy="true"':''}>${icon('refresh')}${refreshLabel}</button>`+btn('add-paper',icon('plus')+'添加稿件','primary'):view==='accounts'?btn('add-account',icon('plus')+'添加期刊账号','primary'):''}</div></div>
+ <div class="content"><div class="page-heading"><div><h1>${titles[view]}</h1>${view==='overview'?'':`<p>${view==='accounts'?'同一期刊可以关联多个账号，每个账号单独管理。':'按时间查看稿件的状态变化与记录来源。'}</p>`}</div><div class="actions">${view==='overview'?`<button class="btn" data-action="refresh" title="查询已接入平台的进行中稿件，跳过待返修和已结束稿件" ${reading?'disabled aria-busy="true"':''}>${icon('refresh')}${refreshLabel}</button>`+btn('add-paper',icon('plus')+'添加稿件','primary'):view==='accounts'?btn('add-account',icon('plus')+'添加期刊账号','primary'):''}</div></div>
  ${view==='overview'?overview():view==='accounts'?accountsPage():historyPage()}
  <footer class="workspace-foot"><span>${icon('laptop')}数据保存在本机 · 密码由系统保护</span><span>按账号在后台读取投稿状态</span></footer></div></main></div>`;
  applyBackground();
 }
 
 function overview() {
- const p=rows(),active=p.filter(x=>!closed(x.status)),review=active.filter(x=>x.status!=='revision'),revision=p.filter(x=>x.status==='revision');
+ const p=rows(),active=p.filter(x=>!closed(x.status)),review=active.filter(x=>x.status==='review'),revision=p.filter(x=>x.status==='revision');
  const accepted=p.filter(x=>x.status==='accepted');
+ const failed=p.filter(x=>x.account.auto_read_supported&&refreshable(x.status)&&syncFor(x).error);
+ const retrySummary=failed.length?'<div class="unread-summary"><span>'+failed.length+' 篇未完成核对</span>'+
+  (refreshing||live.sync_in_progress?'':btn('retry-failed','仅重试未完成稿件','text'))+'</div>':'';
  const cards=[['在投稿件',active,'file',''],['审稿中',review,'eye','purple'],['待返修',revision,'edit','orange'],['已录用',accepted,'check','green']];
  return `<section class="stats" aria-label="投稿概览">${cards.map(([t,group,i,c])=>`<div class="stat"><div class="stat-top"><span>${t}</span><div class="stat-icon ${c}">${icon(i)}</div></div><div class="stat-num">${group.length.toString().padStart(2,'0')}</div><div class="stat-authors" aria-label="我的作者身份统计"><span>一作 <b>${group.filter(paper=>matchesAuthorRole(paper,'first')).length}</b></span><span>通讯 <b>${group.filter(paper=>matchesAuthorRole(paper,'corresponding')).length}</b></span></div></div>`).join('')}</section>
  <div class="work-grid"><section class="panel"><div class="panel-heading"><h2>我的稿件<span class="counter">共 ${p.length} 篇</span></h2><div class="list-heading-tools"><span class="refresh-summary">${icon('clock')}最近检查：<span id="last-checked-at">${lastCheckText()}</span></span><button class="btn text" data-action="sort">${sort==='priority'?'优先处理':'投稿时间 ↓'}</button></div></div>
- ${deadlineSummary()}${unreadPapers().length?`<div class="unread-summary"><button class="btn text ${onlyUnread?'selected':''}" data-action="unread-filter"><span class="unread-dot" aria-hidden="true"></span>${onlyUnread?'正在查看':'查看'} ${unreadPapers().length} 篇未读变化</button><button class="btn text muted" data-action="read-all">全部标为已读</button></div>`:''}<div class="tabs" role="tablist" aria-label="稿件范围">${[['active','进行中',active.length],['all','全部',p.length],['closed','已结束',p.length-active.length]].map(([v,t,n])=>`<button class="tab ${tab===v?'active':''}" role="tab" aria-selected="${tab===v}" data-action="tab" data-id="${v}">${t}<b>${n}</b></button>`).join('')}</div>
+ ${deadlineSummary()}${retrySummary}${unreadPapers().length?`<div class="unread-summary"><button class="btn text ${onlyUnread?'selected':''}" data-action="unread-filter"><span class="unread-dot" aria-hidden="true"></span>${onlyUnread?'正在查看':'查看'} ${unreadPapers().length} 篇未读变化</button><button class="btn text muted" data-action="read-all">全部标为已读</button></div>`:''}<div class="tabs" role="tablist" aria-label="稿件范围">${[['active','进行中',active.length],['all','全部',p.length],['closed','已结束',p.length-active.length]].map(([v,t,n])=>`<button class="tab ${tab===v?'active':''}" role="tab" aria-selected="${tab===v}" data-action="tab" data-id="${v}">${t}<b>${n}</b></button>`).join('')}</div>
  <div class="filters"><label class="search">${icon('search')}<input id="search" aria-label="搜索稿件" placeholder="搜索标题或稿件编号" value="${esc(search)}"></label><select id="journal-filter" aria-label="按期刊筛选"><option value="">全部期刊</option>${current().journals.map(j=>`<option value="${esc(j.id)}" ${journalFilter===j.id?'selected':''}>${esc(j.abbreviation)}</option>`).join('')}</select><select id="author-filter" aria-label="按作者身份筛选">${[['','全部作者身份'],['mine','一作或通讯'],['first','第一作者'],['corresponding','通讯作者']].map(([value,label])=>`<option value="${value}" ${authorFilter===value?'selected':''}>${label}</option>`).join('')}</select></div>
  <div id="paper-results">${paperResults()}</div></section><aside class="rail">${todoPanel()}<section class="panel"><div class="panel-heading"><h2>最近变化</h2><button class="btn text" data-action="nav" data-id="history">全部${unreadPapers().length?` · ${unreadPapers().length} 篇未读`:''}</button></div>${eventsFor().length?`<div class="timeline">${eventsFor().slice(0,3).map(e=>eventHTML(e)).join('')}</div>`:'<p class="quiet">稿件状态有变化时，会记录在这里。</p>'}</section></aside></div>`;
 }
@@ -309,13 +351,13 @@ function paperResults() {
  const priority={revision:0,decision:1,review:2,editor:3,submitted:4,unknown:5,accepted:6,rejected:7,withdrawn:8};
  p.sort((a,b)=>sort==='priority'?((priority[a.status]-priority[b.status])||(a.status==='revision'?((a.due_days??Infinity)-(b.due_days??Infinity)):0)||b.recorded_at.localeCompare(a.recorded_at)):(b.system_submitted_at||'').localeCompare(a.system_submitted_at||''));
  if(!p.length) return `<div class="empty"><div class="empty-icon">${icon('inbox')}</div><h3>${current().manuscripts.length?'没有符合条件的稿件':'你的投稿工作台，准备好了'}</h3><p>${current().manuscripts.length?'试试其他关键词，或调整期刊和作者身份筛选。':current().accounts.length?'选择投稿账号，填写自己的论文英文题目。看板只跟踪你主动添加的论文。':'先添加期刊账号，再填写你要跟踪的论文英文题目。'}</p><div class="actions">${current().manuscripts.length?btn('clear-filters','清除筛选','soft'):(current().accounts.length?btn('add-paper',icon('plus')+'添加我的论文','primary'):btn('add-account',icon('plus')+'添加期刊账号','primary'))}</div></div>`;
- return `<div class="table-wrap"><table class="papers"><thead><tr><th>期刊名称</th><th>论文题目</th><th>当前状态</th><th>第一作者</th><th>通讯作者</th><th title="以期刊系统记录为准">投稿日期</th></tr></thead><tbody>${p.map(x=>`<tr><td><div class="journal-full-name">${esc(x.journal.name)}</div>${journalMetrics(x.journal)}<div class="paper-meta mono">${esc(x.number||'稿件编号待识别')}</div></td><td><button class="paper-title manuscript-title" data-action="detail" data-id="${esc(x.id)}"><span class="paper-title-en ${x.title_en?'':'missing'}" lang="en" title="${esc(x.title_en||'待补充英文题目')}">${esc(x.title_en||'待补充英文题目')}</span></button>${changeHTML(x)}${reminderHTML(x)}</td><td>${badge(x.status,x.status_label)}${x.status_label==='拒稿重投'?'':`<div class="raw">${esc(x.raw_status)}</div>`}<div class="elapsed-days">${statusDaysLabel(x)}</div>${liveReadLabel(x)?`<div class="paper-meta" role="status">${liveReadLabel(x)}</div>`:''}</td><td><span class="author-name ${x.first_author?'':'muted'}">${esc(x.first_author||'待补充')}</span></td><td><span class="author-name ${x.corresponding_author?'':'muted'}">${esc(x.corresponding_author||'待补充')}</span></td><td><span class="submission-date" title="以期刊系统记录为准">${submissionDate(x)}</span><div class="elapsed-days">${submissionDaysLabel(x)}</div></td></tr>`).join('')}</tbody></table></div><div class="table-footer"><span>显示 ${p.length} 篇稿件</span><span>点击题目查看完整标题与状态记录</span></div>`;
+ return `<div class="table-wrap"><table class="papers"><thead><tr><th>期刊名称</th><th>论文题目</th><th>当前状态</th><th>第一作者</th><th>通讯作者</th><th title="以期刊系统记录为准">投稿日期</th></tr></thead><tbody>${p.map(x=>`<tr><td><div class="journal-full-name">${esc(x.journal.name)}</div>${journalMetrics(x.journal)}<div class="paper-meta mono">${esc(x.number||'稿件编号待识别')}</div></td><td><button class="paper-title manuscript-title" data-action="detail" data-id="${esc(x.id)}"><span class="paper-title-en ${x.title_en?'':'missing'}" lang="en" title="${esc(x.title_en||'待补充英文题目')}">${esc(x.title_en||'待补充英文题目')}</span></button>${changeHTML(x)}${reminderHTML(x)}</td><td>${badge(x.status,x.status_label)}${x.status_label==='拒稿重投'?'':`<div class="raw">${esc(x.raw_status)}</div>`}<div class="elapsed-days">${statusDaysLabel(x)}</div>${readInfo(x)}</td><td><span class="author-name ${x.first_author?'':'muted'}">${esc(x.first_author||'待补充')}</span></td><td><span class="author-name ${x.corresponding_author?'':'muted'}">${esc(x.corresponding_author||'待补充')}</span></td><td><span class="submission-date" title="以期刊系统记录为准">${submissionDate(x)}</span><div class="elapsed-days">${submissionDaysLabel(x)}</div></td></tr>`).join('')}</tbody></table></div><div class="table-footer"><span>显示 ${p.length} 篇稿件</span><span>点击题目查看完整标题与状态记录</span></div>`;
 }
 
 function todoPanel() {
  const pending=rows().filter(p=>p.status==='revision').sort((a,b)=>(a.due_days??Infinity)-(b.due_days??Infinity));
- const errors=live.accounts.filter(a=>a.sync_error&&live.manuscripts.some(p=>p.account_id===a.id&&refreshable(p.status)));
- return `<section class="panel"><div class="panel-heading"><h2>待处理<span class="count-pill">${pending.length+errors.length}</span></h2>${icon('clock')}</div><div class="todo">${pending.map(p=>`<div class="todo-item ${p.due_days!==null&&p.due_days<=3?'urgent':''}"><div class="todo-top">${esc(p.journal.abbreviation)} · ${p.status_label==='拒稿重投'?'拒稿重投':'返修'}<span>${dueLabel(p)}</span></div><div class="todo-title">${esc(p.title)}</div><p>截止 ${dateText(p.due_date)}</p>${btn('detail','查看稿件','text',p.id)}</div>`).join('')}${errors.length?errors.map(a=>`<div class="todo-item neutral"><div class="todo-title">${esc(live.journals.find(j=>j.id===a.journal_id)?.abbreviation)} · 读取需要处理</div><p>${esc(a.sync_error)}</p>${btn('nav','管理账号','text','accounts')}</div>`).join(''):!pending.length?'<p class="quiet">暂无待办。添加稿件后，这里会显示返修期限。</p>':''}</div></section>`;
+ const errors=live.accounts.filter(a=>a.auto_read_supported&&a.login_error&&live.manuscripts.some(p=>p.account_id===a.id&&refreshable(p.status)));
+ return `<section class="panel"><div class="panel-heading"><h2>待处理<span class="count-pill">${pending.length+errors.length}</span></h2>${icon('clock')}</div><div class="todo">${pending.map(p=>`<div class="todo-item ${p.due_days!==null&&p.due_days<=3?'urgent':''}"><div class="todo-top">${esc(p.journal.abbreviation)} · ${p.status_label==='拒稿重投'?'拒稿重投':'返修'}<span>${dueLabel(p)}</span></div><div class="todo-title">${esc(p.title)}</div><p>截止 ${dateText(p.due_date)}</p>${btn('detail','查看稿件','text',p.id)}</div>`).join('')}${errors.length?errors.map(a=>`<div class="todo-item neutral"><div class="todo-title">${esc(live.journals.find(j=>j.id===a.journal_id)?.abbreviation)} · 读取需要处理</div><p>${esc(a.login_error)}</p>${btn('nav','管理账号','text','accounts')}</div>`).join(''):!pending.length?'<p class="quiet">暂无待办。添加稿件后，这里会显示返修期限。</p>':''}</div></section>`;
 }
 
 function eventHTML(e, full=false) {
@@ -337,7 +379,7 @@ function historyPage() {
 
 function detail(id) {
  const p=rows().find(x=>x.id===id); if(!p) return;
- $('#drawer').innerHTML=`<div class="modal-head"><h2>稿件详情</h2><button class="icon-btn" data-action="close-drawer" aria-label="关闭稿件详情">${icon('close')}</button></div><div class="drawer-body"><div class="drawer-kicker"><span class="journal-label">${esc(p.journal.abbreviation)}</span><span>${esc(p.round)}</span></div>${journalMetrics(p.journal)}<h2 class="drawer-title" lang="en">${esc(p.title_en||'待补充英文题目')}</h2><p class="drawer-title-zh">${esc(p.title_zh||'待补充中文题目')}</p>${badge(p.status,p.status_label)}<div class="raw">${esc(p.raw_status)}</div>${changeHTML(p)}${reminderHTML(p)}<dl class="drawer-fields">${[['稿件编号',p.number||'待识别'],['期刊',p.journal.name],['第一作者',p.first_author||'待补充'],['通讯作者',p.corresponding_author||'待补充'],['投稿账号',p.account.username],['投稿日期（期刊系统）',submissionDate(p)],['投稿天数',submissionDaysLabel(p)||'待同步'],[p.status_days_source==='observed_at'?'首次检测到本状态': '状态日期',dateText(p.status_started_at)],['状态天数',statusDaysLabel(p)||'待记录'],['返修截止',p.due_date?dateText(p.due_date)+' · '+dueLabel(p):'未记录'],['记录来源',labelSource(p.source)]].map(([a,b])=>`<div><dt>${a}</dt><dd>${esc(b)}</dd></div>`).join('')}</dl><div class="actions">${p.journal.login_url?`<a class="btn" href="${safeUrl(p.journal.login_url)}" target="_blank" rel="noopener noreferrer">${icon('external')}打开投稿网站</a>`:''}${btn('edit-paper',icon('edit')+'编辑记录','primary',p.id)}</div><div class="drawer-section"><h3>状态时间线</h3><div class="timeline">${eventsFor(p.id).map(e=>eventHTML(e)).join('')||'<p class="quiet">尚无状态记录</p>'}</div></div>${p.notes?`<div class="drawer-section"><h3>备注</h3><p class="drawer-notes">${esc(p.notes)}</p></div>`:''}<p class="notice">状态天数优先按网站状态日期计算；网站未提供日期时，从首次检测到该状态起算。</p></div>`;
+ $('#drawer').innerHTML=`<div class="modal-head"><h2>稿件详情</h2><button class="icon-btn" data-action="close-drawer" aria-label="关闭稿件详情">${icon('close')}</button></div><div class="drawer-body"><div class="drawer-kicker"><span class="journal-label">${esc(p.journal.abbreviation)}</span><span>${esc(roundLabel(p))}</span></div>${journalMetrics(p.journal)}<h2 class="drawer-title" lang="en">${esc(p.title_en||'待补充英文题目')}</h2><p class="drawer-title-zh">${esc(p.title_zh||'待补充中文题目')}</p>${badge(p.status,p.status_label)}<div class="raw">${esc(p.raw_status)}</div>${changeHTML(p)}${reminderHTML(p)}<dl class="drawer-fields">${[['稿件编号',p.number||'待识别'],['期刊',p.journal.name],['第一作者',p.first_author||'待补充'],['通讯作者',p.corresponding_author||'待补充'],['投稿账号',p.account.username],['投稿日期（期刊系统）',submissionDate(p)],['投稿天数',submissionDaysLabel(p)||'待同步'],[p.status_days_source==='observed_at'?'首次检测到本状态': '状态日期',dateText(p.status_started_at)],['状态天数',statusDaysLabel(p)||'待记录'],[p.status==='revision'?'返修截止':'上轮返修截止',p.due_date?dateText(p.due_date)+(p.status==='revision'?' · '+dueLabel(p):''):'未记录'],['记录来源',labelSource(p.source)]].map(([a,b])=>`<div><dt>${a}</dt><dd>${esc(b)}</dd></div>`).join('')}</dl><div class="actions">${p.journal.login_url?`<a class="btn" href="${safeUrl(p.journal.login_url)}" target="_blank" rel="noopener noreferrer">${icon('external')}打开投稿网站</a>`:''}${p.status==='revision'?btn('resubmitted','已提交修回稿','primary',p.id):''}${btn('edit-paper',icon('edit')+'编辑记录',p.status==='revision'?'':'primary',p.id)}</div>${roundHistory(p)}<div class="drawer-section"><h3>状态时间线</h3><div class="timeline">${eventsFor(p.id).map(e=>eventHTML(e)).join('')||'<p class="quiet">尚无状态记录</p>'}</div></div>${p.notes?`<div class="drawer-section"><h3>备注</h3><p class="drawer-notes">${esc(p.notes)}</p></div>`:''}<p class="notice">状态天数优先按网站状态日期计算；网站未提供日期时，从首次检测到该状态起算。</p></div>`;
  if(!$('#drawer').open)$('#drawer').showModal();
  const ids=(live.notifications||[]).filter(n=>n.manuscript_id===id).map(n=>n.id);
  markRead(ids).catch(err=>toast(err.message));
@@ -410,7 +452,8 @@ function paperForm(id='') {
  const p=id?live.manuscripts.find(x=>x.id===id):null;
  const journals=live.journals.filter(j=>live.accounts.some(a=>a.journal_id===j.id));
  const selectedJournal=p?live.accounts.find(a=>a.id===p.account_id)?.journal_id:(journals.some(j=>j.id===journalFilter)?journalFilter:journals.length===1?journals[0].id:'');
- modal(p?'编辑稿件':'添加稿件',`<p class="form-intro">${p?'英文题目用于在所选账号下定位稿件，中文题目用于展示。':'填写完整英文题目，已接入期刊的进行中稿件会在保存后自动读取投稿信息。'}</p><div class="field"><label for="f-paper-journal">投稿期刊 <em>*</em></label><select id="f-paper-journal" required><option value="" disabled ${!selectedJournal?'selected':''}>请选择期刊</option>${journals.map(j=>`<option value="${esc(j.id)}" ${j.id===selectedJournal?'selected':''}>${esc(j.name)}</option>`).join('')}</select></div><div class="field"><label for="f-account_id">投稿账号 <em>*</em></label><select id="f-account_id" name="account_id" required ${!selectedJournal?'disabled':''}>${paperAccountOptions(selectedJournal,p?.account_id)}</select></div>${field('title_en','英文题目',p?.title_en||'','请填写投稿时的完整英文题目','text',true)}${p?field('title_zh','中文题目',p.title_zh||'','请输入对应的中文题目'):''}<div class="field-row"><div class="field"><label for="f-first_author">第一作者</label><input id="f-first_author" name="first_author" list="author-options" value="${esc(p?.first_author||'')}" placeholder="输入或选择第一作者姓名" maxlength="250"></div><div class="field"><label for="f-corresponding_author">通讯作者</label><input id="f-corresponding_author" name="corresponding_author" list="author-options" value="${esc(p?.corresponding_author||'')}" placeholder="输入或选择通讯作者姓名" maxlength="250"><datalist id="author-options">${[...new Set([live.profile?.name,...live.manuscripts.flatMap(p=>[p.first_author,p.corresponding_author])].filter(Boolean))].map(n=>`<option value="${n}"></option>`).join('')}</datalist></div></div>${p?`<div class="field-row">${field('number','稿件编号（可选）',p?.number||'','可在查询后补充')}${field('round','投稿轮次',p?.round||'初投','例如 第 1 轮修回')}</div>`:''}<div class="${p?'field-row':''}"><div class="field"><label for="f-status">状态分类 <em>*</em></label><select id="f-status" name="status">${(p?Object.entries(statuses):[['submitted','已投稿'],['review','审稿中'],['revision','待返修'],['accepted','已录用']]).map(([v,l])=>`<option value="${v}" ${(p?.status||'submitted')===v?'selected':''}>${l}</option>`).join('')}</select></div>${p?field('raw_status','网站原始状态',p.raw_status||'','例如 Under Review'):''}</div>${!p?`<div id="new-revision-fields" class="field-section hidden"><div class="field-row">${field('number','稿件编号（可选）','','例如 MS-2026-00123')}${field('round','投稿轮次','第 1 轮返修')}</div>${field('raw_status','网站原始状态（可选）','','按网站显示填写')}<div class="field-row">${field('status_date','返修决定日期','','','date')}${field('due_date','返修截止日期','','','date')}</div></div>`:''}${p?`<div class="field-row"><div class="field"><label for="f-system-submitted-at">投稿日期（期刊系统）</label><input id="f-system-submitted-at" value="${submissionDate(p)}" readonly><small>由期刊系统同步。</small></div>${field('status_date','网站状态日期',p?.status_date||'','','date')}</div>${field('due_date','返修截止日期',p?.due_date||'','','date')}<div class="field"><label for="f-notes">备注</label><textarea id="f-notes" name="notes" placeholder="可选">${esc(p?.notes||'')}</textarea></div>`:''}`,'paper',p?.id||'');
+ modal(p?'编辑稿件':'添加稿件',`<p class="form-intro">${p?'英文题目用于在所选账号下定位稿件，中文题目用于展示。':'填写完整英文题目，已接入期刊的进行中稿件会在保存后自动读取投稿信息。'}</p><div class="field"><label for="f-paper-journal">投稿期刊 <em>*</em></label><select id="f-paper-journal" required><option value="" disabled ${!selectedJournal?'selected':''}>请选择期刊</option>${journals.map(j=>`<option value="${esc(j.id)}" ${j.id===selectedJournal?'selected':''}>${esc(j.name)}</option>`).join('')}</select></div><div class="field"><label for="f-account_id">投稿账号 <em>*</em></label><select id="f-account_id" name="account_id" required ${!selectedJournal?'disabled':''}>${paperAccountOptions(selectedJournal,p?.account_id)}</select></div>${field('title_en','英文题目',p?.title_en||'','请填写投稿时的完整英文题目','text',true)}${p?field('title_zh','中文题目',p.title_zh||'','请输入对应的中文题目'):''}<div class="field-row"><div class="field"><label for="f-first_author">第一作者</label><input id="f-first_author" name="first_author" list="author-options" value="${esc(p?.first_author||'')}" placeholder="输入或选择第一作者姓名" maxlength="250"></div><div class="field"><label for="f-corresponding_author">通讯作者</label><input id="f-corresponding_author" name="corresponding_author" list="author-options" value="${esc(p?.corresponding_author||'')}" placeholder="输入或选择通讯作者姓名" maxlength="250"><datalist id="author-options">${[...new Set([live.profile?.name,...live.manuscripts.flatMap(p=>[p.first_author,p.corresponding_author])].filter(Boolean))].map(n=>`<option value="${esc(n)}"></option>`).join('')}</datalist></div></div>${p?`<div class="field-row">${field('number','稿件编号（可选）',p?.number||'','可在查询后补充')}${field('round','投稿轮次',p?.round||'初投','例如 第 1 轮修回')}</div>`:''}<div class="${p?'field-row':''}"><div class="field"><label for="f-status">状态分类 <em>*</em></label><select id="f-status" name="status">${(p?Object.entries(statuses):[['submitted','已投稿'],['review','审稿中'],['revision','待返修'],['accepted','已录用']]).map(([v,l])=>`<option value="${v}" ${(p?.status||'submitted')===v?'selected':''}>${l}</option>`).join('')}</select></div>${p?field('raw_status','网站原始状态',p.raw_status||'','例如 Under Review'):''}</div>${!p?`<div id="new-revision-fields" class="field-section hidden"><div class="field-row">${field('number','稿件编号（可选）','','例如 MS-2026-00123')}${field('round','投稿轮次','第 1 轮返修')}</div>${field('raw_status','网站原始状态（可选）','','按网站显示填写')}<div class="field-row">${field('status_date','返修决定日期','','','date')}${field('due_date','返修截止日期','','','date')}</div></div>`:''}${p?`<div class="field-row"><div class="field"><label for="f-system-submitted-at">投稿日期（期刊系统）</label><input id="f-system-submitted-at" value="${submissionDate(p)}" readonly><small>由期刊系统同步。</small></div>${field('status_date','网站状态日期',p?.status_date||'','','date')}</div>${field('due_date','返修截止日期',p?.due_date||'','','date')}<div class="field"><label for="f-notes">备注</label><textarea id="f-notes" name="notes" placeholder="可选">${esc(p?.notes||'')}</textarea></div>`:''}`,'paper',p?.id||'');
+ if(p)$('#editor-form').dataset.recordVersion=String(p.record_version);
  updateRevisionFields();
 }
 
@@ -440,6 +483,9 @@ document.addEventListener('click',async e=>{
  else if(action==='add-paper')paperForm();
  else if(action==='edit-paper'){$('#drawer').close();paperForm(id);}
  else if(action==='show-password'){const input=$('#f-password');input.type=input.type==='password'?'text':'password';target.setAttribute('aria-label',input.type==='password'?'显示密码':'隐藏密码');}
+ else if(action==='retry-paper')await runRefresh({manuscript_id:id});
+ else if(action==='retry-failed')await runRefresh({failed_only:true});
+ else if(action==='resubmitted')await markResubmitted(id);
  else if(action==='refresh'){
   await runRefresh();
  }
@@ -462,6 +508,7 @@ document.addEventListener('change',e=>{
 document.addEventListener('submit',async e=>{
  if(e.target.id!=='editor-form')return;e.preventDefault();
  const form=e.target,body=Object.fromEntries(new FormData(form));
+ if(form.dataset.kind==='paper'&&form.dataset.id)body.record_version=Number(form.dataset.recordVersion);
  const oldAccount=form.dataset.kind==='account'?live.accounts.find(a=>a.id===form.dataset.id):null;
  const credentialsChanged=oldAccount && (Boolean(body.password) || body.username!==oldAccount.username || body.login_method!==oldAccount.login_method);
  const deleting=form.dataset.kind.startsWith('delete-');
@@ -487,9 +534,12 @@ document.addEventListener('submit',async e=>{
   if(body.password)body.password='';
   $('#modal').close();$('#modal').innerHTML='';await load();
   view=kind==='account'||kind==='journal'?'accounts':'overview';search='';journalFilter='';authorFilter='';tab='all';onlyUnread=false;savePreferences();render();toast(result.message);
-  if(form.dataset.kind==='paper' && live.manuscripts.some(p=>p.id===result.id&&refreshable(p.status)))await runRefresh({manuscript_id:result.id});
-  else if(credentialsChanged && live.manuscripts.some(p=>p.account_id===result.id&&refreshable(p.status)))await runRefresh({account_id:result.id});
- }catch(err){$('#form-error').textContent=err.message;$('#form-error').classList.remove('hidden');button.disabled=false;button.textContent=deleting?'重试删除':'重新保存';}
+  if(form.dataset.kind==='paper' && result.refresh_needed && live.manuscripts.some(p=>p.id===result.id&&refreshable(p.status)&&live.accounts.find(a=>a.id===p.account_id)?.auto_read_supported))await runRefresh({manuscript_id:result.id});
+  else if(credentialsChanged && live.accounts.find(a=>a.id===result.id)?.auto_read_supported && live.manuscripts.some(p=>p.account_id===result.id&&refreshable(p.status)))await runRefresh({account_id:result.id});
+ }catch(err){
+  if(form.dataset.kind==='paper'&&form.dataset.id){await load().catch(()=>{});render();}
+  if(!$('#form-error')){toast(err.message);return;}
+  $('#form-error').textContent=err.message;$('#form-error').classList.remove('hidden');button.disabled=false;button.textContent=deleting?'重试删除':'重新保存';}
 });
 $('#modal').addEventListener('cancel',()=>{$('#modal').innerHTML='';applyBackground();});
 const drawer = $('#drawer');
@@ -510,7 +560,14 @@ load().then(async()=>{render();if(window.paperdesk)await initializeDesktop();}).
 // Show background refresh results without interrupting an open form or active typing.
 async function pollBackgroundState() {
  try {
+  if(document.hidden&&window.paperdesk)return;
+  const before=live;
+  if(window.paperdesk&&before.sync_progress){
+   const progress=await api('/api/refresh/progress');
+   if(live!==before||JSON.stringify(progress.sync_progress)===JSON.stringify(before.sync_progress))return;
+  }
   const next=await api('/api/state');
+  if(live!==before)return;
   deliverDesktop(next);
   if(document.hidden||$('#modal').open||$('#drawer').open||document.activeElement?.matches('input,textarea,select'))return;
   if(JSON.stringify(next)!==JSON.stringify(live)){live=next;render();}

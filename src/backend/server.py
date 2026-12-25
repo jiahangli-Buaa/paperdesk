@@ -12,7 +12,7 @@ from database import connect as open_database
 import subprocess
 import sys
 import threading
-import unicodedata
+import manuscript_tracking as tracking
 import portal_sync
 import credential_store
 from platform_runtime import user_data_dir, private_mode, ui_dir
@@ -128,30 +128,17 @@ def initialize():
         for column in ('system_submitted_at', 'first_author'):
             if column not in columns:
                 con.execute(f"ALTER TABLE manuscripts ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
-        # Reclassify existing resubmission decisions without changing observation times.
-        for row in con.execute("SELECT id,raw_status FROM manuscripts WHERE status='rejected'").fetchall():
-            if portal_sync.is_reject_resubmit(row['raw_status']):
-                con.execute("UPDATE manuscripts SET status='revision' WHERE id=?", (row['id'],))
-        for row in con.execute("SELECT * FROM events WHERE new_status='rejected'").fetchall():
-            if portal_sync.is_reject_resubmit(row['raw_status']):
-                con.execute("UPDATE events SET new_status='revision' WHERE id=?", (row['id'],))
-                following = con.execute('''SELECT id,old_status FROM events WHERE manuscript_id=?
-                    AND happened_at>? ORDER BY happened_at LIMIT 1''',
-                    (row['manuscript_id'],row['happened_at'])).fetchone()
-                if following and following['old_status']=='rejected':
-                    con.execute("UPDATE events SET old_status='revision' WHERE id=?", (following['id'],))
-        # Repair website observations that confused a submitted revision with a revision request.
-        for row in con.execute("SELECT id,raw_status FROM manuscripts WHERE status='revision' AND source='website'").fetchall():
-            if portal_sync.is_revision_submitted(row['raw_status']):
-                con.execute("UPDATE manuscripts SET status='submitted' WHERE id=?", (row['id'],))
-        for row in con.execute("SELECT * FROM events WHERE new_status='revision' AND source='website'").fetchall():
-            if portal_sync.is_revision_submitted(row['raw_status']):
-                con.execute("UPDATE events SET new_status='submitted' WHERE id=?", (row['id'],))
-                following = con.execute('''SELECT id,old_status FROM events WHERE manuscript_id=?
-                    AND happened_at>? ORDER BY happened_at LIMIT 1''',
-                    (row['manuscript_id'],row['happened_at'])).fetchone()
-                if following and following['old_status']=='revision':
-                    con.execute("UPDATE events SET old_status='submitted' WHERE id=?", (following['id'],))
+        for column, definition in (
+                ('record_version', 'INTEGER NOT NULL DEFAULT 0'),
+                ('pending_revision', "TEXT NOT NULL DEFAULT ''"),
+                ('round_dates', "TEXT NOT NULL DEFAULT '{}'"),
+                ('read_error', "TEXT NOT NULL DEFAULT ''"),
+                ('date_warnings', 'INTEGER NOT NULL DEFAULT 0')):
+            if column not in columns:
+                con.execute(f'ALTER TABLE manuscripts ADD COLUMN {column} {definition}')
+        if 'pending_revision' not in columns:
+            tracking.recover_resubmissions(con)
+        tracking.repair_classifications(con, status_label)
         # Recover explicit dates already captured in website status text.
         for row in con.execute("SELECT id,status,raw_status,status_date,due_date FROM manuscripts WHERE source='website'").fetchall():
             metadata = portal_sync.status_metadata(row['raw_status'])
@@ -209,7 +196,12 @@ def state():
                   for name in ('journals', 'accounts', 'manuscripts', 'events')}
         result['last_checked_at'] = con.execute('SELECT last_checked_at FROM sync_state WHERE id=1').fetchone()['last_checked_at']
         account_checks = {row['account_id']: dict(row) for row in con.execute('SELECT * FROM account_sync')}
+        result['manuscript_sync'] = {}
         for paper in result['manuscripts']:
+            result['manuscript_sync'][paper['id']] = {
+                'error': paper.pop('read_error'), 'date_warnings': paper.pop('date_warnings')}
+            paper['round_dates'] = json.loads(paper['round_dates'])
+            paper['pending_revision'] = bool(paper['pending_revision'])
             paper['status_label'] = status_label(paper['status'], paper['raw_status'])
         for event in result['events']:
             event['new_status_label'] = status_label(event['new_status'], event['raw_status'])
@@ -218,11 +210,17 @@ def state():
             account.update(last_checked_at=check.get('last_success_at'), sync_error=check.get('error', ''))
             journal = next(j for j in result['journals'] if j['id'] == account['journal_id'])
             account['auto_read_supported'] = portal_sync.supported(journal['login_url'], account['login_method'], journal['platform'])
-        # A successful retry can finish a partially completed check without re-reading other accounts.
-        papers = [p for p in result['manuscripts'] if p['status'] in REFRESH_STATUSES]
-        used_accounts = {p['account_id'] for p in papers}
-        if papers and all(p['last_success'] for p in papers) and not any(
-                a['sync_error'] for a in result['accounts'] if a['id'] in used_accounts):
+            account['login_error'] = account['sync_error']
+            summaries = [result['manuscript_sync'][p['id']] for p in result['manuscripts']
+                         if p['account_id'] == account['id'] and p['status'] in REFRESH_STATUSES]
+            errors = list(dict.fromkeys(item['error'] for item in summaries if item['error']))
+            warnings = sum(item['date_warnings'] for item in summaries)
+            account['sync_error'] = account['login_error'] or '；'.join(errors) or (
+                f'{warnings} 项网站日期暂未识别' if warnings else '')
+        # Only supported, active papers contribute to the last complete check.
+        supported_ids = {a['id'] for a in result['accounts'] if a['auto_read_supported']}
+        papers = [p for p in result['manuscripts'] if p['status'] in REFRESH_STATUSES and p['account_id'] in supported_ids]
+        if papers and all(p['last_success'] and not result['manuscript_sync'][p['id']]['error'] for p in papers):
             complete_through = min(p['last_success'] for p in papers)
             result['last_checked_at'] = max(result['last_checked_at'] or '', complete_through)
         metric_checks = {row['journal_id']:dict(row) for row in con.execute('SELECT * FROM journal_metric_sync')}
@@ -240,7 +238,7 @@ def state():
         result['journal_metric_sync'][journal['id']] = {
             'pending':journal['id'] in pending, 'last_checked_at':check.get('last_success_at'),
             'error':check.get('error','')}
-    result.update(token=TOKEN, keychain_ready=credential_store.ready(), version='1.2', profile=PROFILE.state(),
+    result.update(token=TOKEN, keychain_ready=credential_store.ready(), version='1.3', profile=PROFILE.state(),
                   auto_refresh=SCHEDULE.state(), sync_in_progress=SYNC_LOCK.locked(),
                   appearance=APPEARANCE.state())
     result['sync_progress'] = progress
@@ -251,6 +249,10 @@ def state():
 def status_label(status, raw):
     if status == 'revision' and portal_sync.is_reject_resubmit(raw):
         return '拒稿重投'
+    if status == 'submitted' and (portal_sync.is_revision_submitted(raw) or raw == '已提交修回稿'):
+        return '已修回'
+    if status == 'editor':
+        return portal_sync.editor_stage(raw) or STATUSES[status]
     return STATUSES.get(status, status)
 
 
@@ -472,8 +474,25 @@ def connect_account(body):
 
 
 def manuscript_save(body, manuscript_id=None):
+    with connect() as con:
+        con.execute('BEGIN IMMEDIATE')
+        old = None
+        if manuscript_id:
+            old = con.execute('SELECT * FROM manuscripts WHERE id=?', (manuscript_id,)).fetchone()
+            if not old:
+                raise ValueError('找不到该稿件')
+            if 'record_version' in body and int(body['record_version']) != old['record_version']:
+                raise ValueError('稿件已更新，请重新打开详情核对最新状态后再保存')
+            # A partial edit (including the resubmission action) uses the current row.
+            if 'title' not in body:
+                body = {**dict(old), **body}
+                body['number'] = body.get('number') or ''
+        return save_manuscript_fields(con, body, manuscript_id, old)
+
+
+def save_manuscript_fields(con, body, manuscript_id, old):
     account_id = text_field(body, 'account_id', True)
-    legacy_title = text_field(body, 'title', limit=500)
+    legacy_title = text_field(body, 'title', limit=1000)
     title_en = text_field(body, 'title_en', limit=1000)
     title_zh = text_field(body, 'title_zh', limit=1000)
     bilingual = 'title_en' in body or 'title_zh' in body
@@ -497,152 +516,150 @@ def manuscript_save(body, manuscript_id=None):
     revision = text_field(body, 'round', limit=60) or '初投'
     notes = text_field(body, 'notes', limit=5000)
     stamp = now()
-    with connect() as con:
-        if not con.execute('SELECT 1 FROM accounts WHERE id=?', (account_id,)).fetchone():
-            raise ValueError('请先添加一个期刊账号')
-        duplicate = con.execute('SELECT id FROM manuscripts WHERE account_id=? AND number=?',
-                                (account_id, number)).fetchone()
-        if duplicate and duplicate['id'] != manuscript_id:
-            raise ValueError('此账号下已记录该稿件编号，请编辑已有稿件')
-        identifier = manuscript_id or str(uuid4())
-        old = None
-        if manuscript_id:
-            old = con.execute('SELECT * FROM manuscripts WHERE id=?', (identifier,)).fetchone()
-            if not old:
-                raise ValueError('找不到该稿件')
-            if not bilingual:
-                title_en = title_en or old['title_en']
-                title_zh = title_zh or old['title_zh']
-            if 'corresponding_author' not in body:
-                corresponding_author = old['corresponding_author']
-            if 'first_author' not in body:
-                first_author = old['first_author']
-            if 'submitted_at' not in body:
-                submitted = old['submitted_at']
-            title = title_zh or title_en
-            con.execute('''UPDATE manuscripts SET account_id=?,title=?,number=?,status=?,raw_status=?,
-                        submitted_at=?,status_date=?,due_date=?,round=?,notes=?,recorded_at=?,source='manual'
-                        ,title_en=?,title_zh=?,corresponding_author=?,first_author=?
-                        WHERE id=?''', (account_id,title,number,status,raw_status,submitted,status_date,
-                                        due_date,revision,notes,stamp,title_en,title_zh,corresponding_author,first_author,identifier))
-        else:
-            title = title_zh or title_en
-            con.execute('''INSERT INTO manuscripts
-                        (id,account_id,title,number,status,raw_status,submitted_at,status_date,due_date,
-                         round,notes,recorded_at,last_success,source,title_en,title_zh,corresponding_author,first_author)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                        (identifier,account_id,title,number,status,raw_status,submitted,status_date,
-                         due_date,revision,notes,stamp,None,'manual',title_en,title_zh,corresponding_author,first_author))
-        if not old or old['status'] != status or old['raw_status'] != raw_status:
-            con.execute('INSERT INTO events VALUES (?,?,?,?,?,?,?)',
-                        (str(uuid4()),identifier,stamp,old['status'] if old else None,status,raw_status,'manual'))
-    return {'ok': True, 'id': identifier, 'message': '稿件已保存'}
+    if not con.execute('SELECT 1 FROM accounts WHERE id=?', (account_id,)).fetchone():
+        raise ValueError('请先添加一个期刊账号')
+    duplicate = con.execute('SELECT id FROM manuscripts WHERE account_id=? AND number=?',
+                            (account_id, number)).fetchone()
+    if duplicate and duplicate['id'] != manuscript_id:
+        raise ValueError('此账号下已记录该稿件编号，请编辑已有稿件')
+    identifier = manuscript_id or str(uuid4())
+    refresh_needed = not old
+    if old:
+        if not bilingual:
+            title_en = title_en or old['title_en']
+            title_zh = title_zh or old['title_zh']
+        corresponding_author = corresponding_author if 'corresponding_author' in body else old['corresponding_author']
+        first_author = first_author if 'first_author' in body else old['first_author']
+        submitted = submitted if 'submitted_at' in body else old['submitted_at']
+        different_account = account_id != old['account_id']
+        identity_changed = different_account or number != old['number'] or title_en != old['title_en']
+        status_changed = status != old['status']
+        refresh_needed = identity_changed or status_changed
+        pending = old['pending_revision']
+        if status_changed:
+            pending = ''
+            if raw_status == old['raw_status']:
+                raw_status = STATUSES[status]
+            if status_date == old['status_date']:
+                status_date = ''
+            if old['status'] == 'revision' and status == 'submitted':
+                pending = json.dumps(dict(number=old['number'], decision_date=old['status_date'],
+                                          submitted_on=datetime.now(PROFILE.zone()).date().isoformat()))
+                if raw_status == STATUSES[status]:
+                    raw_status = '已提交修回稿'
+        edited = identity_changed or status_changed or raw_status != old['raw_status'] or (
+            status_date != old['status_date'] or due_date != old['due_date'])
+        source = 'manual' if edited else old['source']
+        if different_account or (number and old['number'] and tracking.parts(number)[0] != tracking.parts(old['number'])[0]):
+            con.execute("UPDATE manuscripts SET system_submitted_at='',round_dates='{}' WHERE id=?", (identifier,))
+        con.execute('''UPDATE manuscripts SET account_id=?,title=?,number=?,status=?,raw_status=?,
+                    submitted_at=?,status_date=?,due_date=?,round=?,notes=?,recorded_at=?,source=?,
+                    title_en=?,title_zh=?,corresponding_author=?,first_author=?,pending_revision=?,
+                    record_version=record_version+1, last_success=CASE WHEN ? THEN NULL ELSE last_success END,
+                    read_error=CASE WHEN ? THEN '' ELSE read_error END,
+                    date_warnings=CASE WHEN ? THEN 0 ELSE date_warnings END WHERE id=?''',
+                    (account_id,title_zh or title_en,number,status,raw_status,submitted,status_date,
+                     due_date,revision,notes,stamp if edited else old['recorded_at'],source,title_en,title_zh,
+                     corresponding_author,first_author,pending,refresh_needed,refresh_needed,edited,identifier))
+    else:
+        con.execute('''INSERT INTO manuscripts
+                    (id,account_id,title,number,status,raw_status,submitted_at,status_date,due_date,
+                     round,notes,recorded_at,last_success,source,title_en,title_zh,corresponding_author,first_author)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    (identifier,account_id,title_zh or title_en,number,status,raw_status,submitted,status_date,
+                     due_date,revision,notes,stamp,None,'manual',title_en,title_zh,corresponding_author,first_author))
+    if not old or old['status'] != status or old['raw_status'] != raw_status:
+        con.execute('INSERT INTO events VALUES (?,?,?,?,?,?,?)',
+                    (str(uuid4()),identifier,stamp,old['status'] if old else None,status,raw_status,'manual'))
+    return {'ok': True, 'id': identifier, 'message': '稿件已保存', 'refresh_needed': refresh_needed}
 
 
 def tracked_matches(account_id, portal_rows):
-    """Resolve only manuscripts the user explicitly added; never import a whole account."""
-    def title_key(value):
-        return ' '.join(unicodedata.normalize('NFKC', value or '').split()).casefold()
-
-    def base_number(value):
-        return re.sub(r'(?:\.R|R)\d+$', '', value or '', flags=re.I)
-
-    def revision_number(row):
-        revision = re.search(r'(?:\.R|R)(\d+)$', row.get('number', ''), re.I)
-        return int(revision[1]) if revision else 0
-
     with connect() as con:
-        tracked = [dict(row) for row in con.execute('SELECT * FROM manuscripts WHERE account_id=?', (account_id,))]
-    results = []
-    for paper in tracked:
-        if paper['number']:
-            candidates = [row for row in portal_rows if base_number(row.get('number')) == base_number(paper['number'])]
-            matched_by = 'number'
-        else:
-            key = title_key(paper['title_en'])
-            candidates = [row for row in portal_rows if key and title_key(row.get('title_en') or row.get('title')) == key]
-            matched_by = 'title'
-        # ScholarOne displays earlier decisions alongside the explicitly numbered revisions.
-        if len(candidates) > 1 and len({base_number(row.get('number')) for row in candidates}) == 1:
-            ordered = sorted(candidates, key=revision_number)
-            if len({revision_number(row) for row in ordered}) == len(ordered):
-                latest = dict(ordered[-1])
-                if revision_number(ordered[0]) == 0:
-                    latest['submitted_at'] = ordered[0].get('submitted_at', '')
-                candidates = [latest]
-        results.append({'manuscript_id': paper['id'], 'matched_by': matched_by,
-                        'status': 'matched' if len(candidates)==1 else 'ambiguous' if candidates else 'not_found',
-                        'match': candidates[0] if len(candidates)==1 else None})
-    return results
+        tracked = con.execute('SELECT * FROM manuscripts WHERE account_id=?', (account_id,)).fetchall()
+    return [tracking.match_paper(paper, portal_rows) for paper in tracked]
+
+
+def save_observation(con, paper, data, stamp):
+    pid = paper['id']
+    fields = ('number', 'status', 'raw_status', 'system_submitted_at', 'status_date', 'due_date')
+    edited = any(paper[k] != data[k] for k in fields)
+    con.execute("""UPDATE manuscripts SET number=?,status=?,raw_status=?,system_submitted_at=?,
+        status_date=?,due_date=?,round_dates=?,date_warnings=?,read_error='',pending_revision='',
+        last_success=?,source='website',recorded_at=?,record_version=record_version+? WHERE id=?""",
+        (*(data[k] for k in fields),data['round_dates'],data['date_warnings'],stamp,stamp,int(edited),pid))
+    if data['changed']:
+        event_id = str(uuid4())
+        con.execute('INSERT INTO events VALUES (?,?,?,?,?,?,?)',
+                    (event_id,pid,stamp,paper['status'],data['status'],data['raw_status'],'website'))
+        ATTENTION.changed(con, event_id, pid, stamp, status_label(paper['status'],paper['raw_status']),
+                          paper['raw_status'])
 
 
 def refresh_account(account, journal, tracked, interactive=False):
     account_id = account['id']
-    checked_ids, updated = set(), 0
     attempted = now()
-    error = ''
+    account_error = ''
+    observations = {}
+    errors = {}
+    messages = {'ambiguous': '存在同名稿件，请补充稿件编号',
+                'older': '网站仅显示更早轮次，已保留当前稿件并继续跟踪',
+                'not_found': '未找到已添加的论文，请核对完整英文题目和投稿账号'}
     try:
-        portal_rows = portal_sync.read_account(account, journal, tracked, DATA,
+        rows = portal_sync.read_account(account, journal, tracked, DATA,
             **({'interactive':True} if interactive else {}))
-        selected_ids = {p['id'] for p in tracked}
-        matches = [m for m in tracked_matches(account_id, portal_rows) if m['manuscript_id'] in selected_ids]
-        observations = []
-        unknown_dates = 0
-        for match in matches:
+        for paper in tracked:
+            pid = paper['id']
+            match = tracking.match_paper(paper, rows)
             if match['status'] != 'matched':
-                error = '存在同名稿件，请补充稿件编号' if match['status'] == 'ambiguous' else '未找到已添加的论文，请核对完整英文题目和投稿账号'
+                errors[pid] = messages[match['status']]
                 continue
-            row = match['match']
-            dates = []
-            metadata = portal_sync.status_metadata(row['raw_status'])
-            for key in ('submitted_at', 'status_date', 'due_date'):
-                try:
-                    dates.append(portal_sync.submission_date(row.get(key) or metadata.get(key, '')))
-                except portal_sync.PortalError:
-                    dates.append(None)
-                    unknown_dates += 1
-            observations.append((match['manuscript_id'], row, *dates))
-        if unknown_dates:
-            error = '；'.join(filter(None, (error, f'{unknown_dates} 项网站日期暂未识别；可识别的稿件信息已同步')))
-        stamp = now()
-        with connect() as con:
-            for paper_id, row, submitted, status_date, due_date in observations:
-                old = con.execute('SELECT * FROM manuscripts WHERE id=? AND account_id=?', (paper_id, account_id)).fetchone()
-                if not old:
-                    continue
-                raw = row['raw_status']
-                status = portal_sync.normalize_status(raw, journal['platform'])
-                changed = portal_sync.status_identity(old['status'], old['raw_status']) != portal_sync.status_identity(status, raw)
-                saved_status_date = status_date or ('' if changed else old['status_date'])
-                saved_due_date = old['due_date']
-                if status == 'revision':
-                    if due_date:
-                        saved_due_date = due_date
-                    elif changed:
-                        saved_due_date = ''
-                con.execute("""UPDATE manuscripts SET number=?,status=?,raw_status=?,system_submitted_at=?,
-                    last_success=?,source='website',recorded_at=?,status_date=?,due_date=? WHERE id=?""",
-                    (row['number'] or None, status, raw, submitted or old['system_submitted_at'], stamp, stamp,
-                     saved_status_date, saved_due_date, paper_id))
-                if changed:
-                    event_id = str(uuid4())
-                    con.execute('INSERT INTO events VALUES (?,?,?,?,?,?,?)',
-                        (event_id, paper_id, stamp, old['status'], status, raw, 'website'))
-                    ATTENTION.changed(con, event_id, paper_id, stamp,
-                                      status_label(old['status'], old['raw_status']), old['raw_status'])
-                    updated += 1
-                checked_ids.add(paper_id)
-    except portal_sync.PortalError as exc:
-        error = str(exc)
-    except (OSError, sqlite3.IntegrityError):
-        error = '读取结果未能保存，请核对是否重复添加了同一篇论文'
+            data = tracking.observation(paper, match, journal['platform'])
+            if data is None:
+                errors[pid] = '网站仍显示上轮决定，已保留修回记录并继续跟踪'
+            else:
+                observations[pid] = data
+    except (portal_sync.PortalError, OSError, RuntimeError) as exc:
+        account_error = str(exc) if isinstance(exc, portal_sync.PortalError) else '读取组件暂时不可用，请重试'
+        errors = {p['id']: account_error for p in tracked}
+
+    checked_ids, updated, warnings = set(), 0, 0
     with connect() as con:
-        con.execute('''INSERT INTO account_sync(account_id,last_attempt_at,last_success_at,error)
+        con.execute('BEGIN IMMEDIATE')
+        stamp = now()
+        current = con.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone()
+        if not current or any(current[k] != account[k] for k in ('username','login_method','session_generation')):
+            return dict(checked_ids=set(), updated=0, warnings=0, error='账号已修改，请重新刷新')
+        for paper in tracked:
+            pid = paper['id']
+            old = con.execute('SELECT * FROM manuscripts WHERE id=? AND account_id=?', (pid, account_id)).fetchone()
+            if not old or old['record_version'] != paper['record_version']:
+                errors[pid] = '读取期间稿件已修改，已保留修改内容'
+                continue
+            if pid not in errors:
+                data = observations[pid]
+                con.execute('SAVEPOINT observation')
+                try:
+                    save_observation(con, old, data, stamp)
+                except sqlite3.IntegrityError:
+                    con.execute('ROLLBACK TO observation')
+                    errors[pid] = '稿件编号冲突，请核对是否重复添加了同一篇论文'
+                finally:
+                    con.execute('RELEASE observation')
+                if pid not in errors:
+                    checked_ids.add(pid)
+                    updated += int(data['changed'])
+                    warnings += data['date_warnings']
+            if pid in errors:
+                con.execute('UPDATE manuscripts SET read_error=?,date_warnings=0 WHERE id=?', (errors[pid],pid))
+        con.execute("""INSERT INTO account_sync(account_id,last_attempt_at,last_success_at,error)
             VALUES(?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET
             last_attempt_at=excluded.last_attempt_at,
-            last_success_at=COALESCE(excluded.last_success_at,account_sync.last_success_at),error=excluded.error''',
-            (account_id, attempted, now() if not error else None, error))
-    return {'checked_ids': checked_ids, 'updated': updated, 'error': error}
+            last_success_at=COALESCE(excluded.last_success_at,account_sync.last_success_at),error=excluded.error""",
+            (account_id,attempted,stamp if not errors else None,account_error))
+    # No progress is published until the entire write transaction has committed.
+    return dict(checked_ids=checked_ids, updated=updated, warnings=warnings,
+                error='；'.join(dict.fromkeys(errors.values())))
 
 
 def refresh(body, lock_held=False):
@@ -660,15 +677,20 @@ def refresh(body, lock_held=False):
             papers = [dict(row) for row in con.execute('SELECT * FROM manuscripts')]
             accounts = {row['id']: dict(row) for row in con.execute('SELECT * FROM accounts')}
             journals = {row['id']: dict(row) for row in con.execute('SELECT * FROM journals')}
-        eligible = [p for p in papers if p['status'] in REFRESH_STATUSES]
+        supported_ids = {aid for aid,account in accounts.items()
+                         if portal_sync.supported(journals[account['journal_id']]['login_url'],
+                                                  account['login_method'],journals[account['journal_id']]['platform'])}
+        eligible = [p for p in papers if p['status'] in REFRESH_STATUSES and p['account_id'] in supported_ids]
+        failed_only = body.get('failed_only') is True
         selected = [p for p in eligible if (not identifier or p['id'] == identifier)
-                    and (not account_identifier or p['account_id'] == account_identifier)]
+                    and (not account_identifier or p['account_id'] == account_identifier)
+                    and (not failed_only or p['read_error'])]
         if not selected:
             return {'ok': True, 'checked': 0, 'updated': 0, 'issues': [],
                     'message': '当前没有需要刷新的进行中稿件' if papers else '请先添加要跟踪的论文'}
-        if not identifier and not account_identifier:
+        if not identifier and not account_identifier and not failed_only:
             queue_journal_metrics()
-        checked_ids, issues, updated = set(), [], 0
+        checked_ids, issues, updated, warnings = set(), [], 0, 0
         account_ids = list(dict.fromkeys(p['account_id'] for p in selected))
         selected_ids = [p['id'] for p in selected]
         completed_accounts = []
@@ -681,14 +703,18 @@ def refresh(body, lock_held=False):
         publish_progress()
         # Profiles and credentials belong to individual accounts, including accounts
         # at the same journal. Publish each result as soon as it has been saved.
-        with ThreadPoolExecutor(max_workers=len(account_ids)) as pool:
+        with ThreadPoolExecutor(max_workers=min(len(account_ids), 6)) as pool:
             futures = {pool.submit(refresh_account, accounts[account_id],
                 journals[accounts[account_id]['journal_id']],
                 [p for p in selected if p['account_id'] == account_id], interactive):account_id
                 for account_id in account_ids}
             for future in as_completed(futures):
                 account_id = futures[future]
-                outcome = future.result()
+                try:
+                    outcome = future.result()
+                except sqlite3.Error:
+                    outcome = dict(checked_ids=set(), updated=0, warnings=0, error='本账号保存未完成，请重试')
+                warnings += outcome['warnings']
                 checked_ids.update(outcome['checked_ids'])
                 updated += outcome['updated']
                 completed_accounts.append(account_id)
@@ -707,10 +733,12 @@ def refresh(body, lock_held=False):
             failed_account = accounts[issues[0]['account_id']]
             journal_label = journals[failed_account['journal_id']]['abbreviation']
             message += '。' + journal_label + '：' + issues[0]['message']
+        if warnings:
+            message += f'。{warnings} 项网站日期暂未识别，其他信息已同步'
         seconds = round(monotonic() - started, 1)
         message += f' · 耗时 {seconds:g} 秒'
         return {'ok': True, 'checked': len(checked_ids), 'updated': updated, 'issues': issues,
-                'message': message, 'duration_seconds': seconds}
+                'message': message, 'duration_seconds': seconds, 'date_warnings':warnings}
     finally:
         with SYNC_PROGRESS_LOCK:
             SYNC_PROGRESS = None
@@ -749,6 +777,12 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path.startswith('/api/') and self.headers.get('X-Paperdesk-Token') != TOKEN:
             return self.respond(403, {'error': '请从 Paperdesk 应用内访问'})
+        if path == '/api/notifications/pending':
+            return self.respond(200, ATTENTION.desktop_pending())
+        if path == '/api/refresh/progress':
+            with SYNC_PROGRESS_LOCK:
+                progress = SYNC_PROGRESS
+            return self.respond(200, {'sync_progress': progress})
         if path == '/api/state':
             return self.respond(200, state())
         if path == '/api/background/image':

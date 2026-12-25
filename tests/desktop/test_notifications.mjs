@@ -58,3 +58,15 @@ await vm.runInContext('pollBackgroundState()',context);
 assert.equal(vm.runInContext('live.manuscripts[0].title_en',context),'Completed account during ongoing refresh');
 element('#modal').open=false;
 console.log('PASS: notification permission, delivery content, current token, duplicate suppression');
+
+const sample=['submitted','editor','review','decision','unknown','revision'].map((status,i)=>({
+ id:'paper'+i,title_en:'Paper '+i,account_id:'author',status,unread_changes:[],deadline_alerts:[],due_days:null
+}));
+context.sample=sample;
+vm.runInContext("live={journals:[{id:'j',name:'Test'}],accounts:[{id:'author',journal_id:'j',auto_read_supported:true}],manuscripts:sample,events:[],manuscript_sync:{paper1:{error:'未匹配稿件'},paper2:{date_warnings:1}}};refreshing=false;render()",context);
+assert.deepEqual([...element('#app').innerHTML.matchAll(/class="stat-num">([0-9]+)/g)].map(m=>m[1]),['06','01','01','00']);
+assert.equal(vm.runInContext('liveReadLabel(rows()[0])',context),'');
+assert.equal(vm.runInContext('liveReadLabel(rows()[2])',context),'1 项日期待核对');
+assert.match(element('#app').innerHTML,/仅重试未完成稿件/);
+assert.equal((element('#app').innerHTML.match(/重试此稿/g)||[]).length,1);
+console.log('PASS: accurate review totals and manuscript-level errors and warnings');

@@ -1,7 +1,7 @@
 {
   "name": "paperdesk-desktop",
   "productName": "Paperdesk",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "集中查看自己的论文投稿进度",
   "author": "Paperdesk",
   "private": true,
@@ -10,9 +10,7 @@
     "start": "electron .",
     "test": "node scripts/test.cjs",
     "prepare:mac": "python3 scripts/prepare_runtime.py macos-arm64",
-    "prepare:win": "python3 scripts/prepare_runtime.py windows-x64",
     "package:mac": "electron-builder --config build/config/electron-builder.cjs --mac dmg --arm64 --publish never",
-    "package:win": "electron-builder --config build/config/electron-builder.cjs --win nsis --x64 --publish never",
     "verify:package": "node scripts/audit-package.cjs",
     "smoke": "node scripts/smoke-desktop.cjs",
     "release:collect": "node scripts/collect-release.cjs",

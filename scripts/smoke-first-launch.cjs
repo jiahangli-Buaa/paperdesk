@@ -2,10 +2,10 @@ const {_electron}=require('playwright-core');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),assert=require('node:assert/strict');
 const {execFileSync}=require('node:child_process');
 const {componentsReady}=require('../src/desktop/browser-components.cjs');
-const root=path.resolve(__dirname,'..'),target=process.platform==='darwin'?'macos-arm64':'windows-x64';
+const root=path.resolve(__dirname,'..'),target='macos-arm64';
 const data=fs.mkdtempSync(path.join(os.tmpdir(),'paperdesk-first-launch-'));
-const executable=process.env.PAPERDESK_TEST_EXECUTABLE||path.join(root,'build/work',process.platform==='darwin'?target:'windows-x64-offline',process.platform==='darwin'?'mac-arm64/Paperdesk.app/Contents/MacOS/Paperdesk':'win-unpacked/Paperdesk.exe');
-const resources=process.platform==='darwin'?path.resolve(executable,'../../Resources'):path.join(path.dirname(executable),'resources');
+const executable=process.env.PAPERDESK_TEST_EXECUTABLE||path.join(root,'build/work',target,'mac-arm64/Paperdesk.app/Contents/MacOS/Paperdesk');
+const resources=path.resolve(executable,'../../Resources');
 const runtime=path.join(resources,'runtime'),bundled=path.join(runtime,'browsers'),output=path.join(root,'build/test-results');
 fs.mkdirSync(output,{recursive:true});
 const report={target,testData:data,components:bundled,checks:[],errors:[]};
@@ -15,7 +15,7 @@ const launch=()=>_electron.launch({executablePath:executable,args:[],env,timeout
 let app;
 (async()=>{
  assert.ok(componentsReady(path.join(runtime,'browser-module/playwright-core'),bundled));
- execFileSync(process.platform==='darwin'?path.join(runtime,'node/bin/node'):path.join(runtime,'node/node.exe'),[path.join(root,'scripts/smoke-browsers.cjs')],{env:{...env,PAPERDESK_TEST_RUNTIME:runtime},timeout:90000,stdio:'inherit'});
+ execFileSync(path.join(runtime,'node/bin/node'),[path.join(root,'scripts/smoke-browsers.cjs')],{env:{...env,PAPERDESK_TEST_RUNTIME:runtime},timeout:90000,stdio:'inherit'});
  report.checks.push('Bundled Chromium and Firefox launch and render local content');
  app=await launch();let page=await app.firstWindow();
  page.on('pageerror',error=>report.errors.push(error.message));

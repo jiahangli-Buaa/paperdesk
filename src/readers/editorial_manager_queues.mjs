@@ -1,10 +1,9 @@
+import {matchesSeries, coversCurrentRound} from './revision_matching.mjs';
 import {readEditorialManagerTable,expandEditorialManagerPage} from './editorial_manager_rows.mjs';
 
 const queues = ['Submissions Being Processed', 'Revisions Being Processed',
   'Submissions Needing Revision', 'Incomplete Revisions', 'Incomplete Submissions Being Revised',
   'Submissions with a Decision', 'Submissions with Production Completed'];
-const baseNumber = value => String(value || '').replace(/(?:\.R|R)\d+$/i, '');
-const key = value => String(value || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 const navigating = error => /frame (?:was|has been) detached|execution context was destroyed|cannot find context with specified id/i.test(error.message);
 
 async function visible(locator) {
@@ -44,9 +43,8 @@ export async function openEditorialManagerAuthorMenu(page) {
 
 export async function readEditorialManagerQueues(page, input, {onStage = () => {}} = {}) {
   const collected = new Map();
-  const matches = (paper, row) => paper.number ? baseNumber(row.number) === baseNumber(paper.number)
-    : key(row.title_en) === key(paper.title_en);
-  const complete = () => input.tracked.every(paper => [...collected.values()].some(row => matches(paper, row)));
+  const complete = () => input.tracked.every(paper =>
+    [...collected.values()].some(row => coversCurrentRound(paper,row)));
   const collect = async (scope, queue = '') => {
     onStage('read');
     if (await emptyQueue(scope)) return;
@@ -54,9 +52,13 @@ export async function readEditorialManagerQueues(page, input, {onStage = () => {
     // Some EM journals replace the content frame or navigate the top-level page.
     scope = await editorialManagerScope(page, 'table');
     for (const row of await readEditorialManagerTable(scope, queue)) {
-      if (!input.tracked.some(paper => matches(paper, row))) continue;
+      if (!input.tracked.some(paper => matchesSeries(paper, row))) continue;
       if (!row.title_en || !row.raw_status) throw new Error('unrecognized_table');
-      collected.set(row.number || row, row);
+      // A restored decision page can still show the previous action for a
+      // resubmission with an unchanged number. Prefer the active queue.
+      const prior = collected.get(row.number);
+      const active = ['Submissions Being Processed','Revisions Being Processed'].includes(queue);
+      if (!prior || active) collected.set(row.number || row, row);
     }
   };
   // EM displays its authenticated header before the content frame finishes

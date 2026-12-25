@@ -28,6 +28,7 @@ export const chromium={async launchPersistentContext(profile,options){
  await context.route('**/*',async route=>{
   if(!route.request().url().startsWith(base))return route.abort();
   const endpoint=new URL(route.request().url()).pathname.split('/').at(-1);
+  if(endpoint==='decision-next'){stats.next++;await save();return route.fulfill({body:row('MS-001.R1')});}
   if(endpoint==='next'){stats.next++;await save();return route.fulfill({body:row('LAST')});}
   if(endpoint==='expanded'){stats.expanded++;await save();return route.fulfill({body:''});}
   if(endpoint==='submitted')stats.submitted++;
@@ -39,7 +40,11 @@ export const chromium={async launchPersistentContext(profile,options){
    '<div id="authorDashboardQueue_wrapper"><select name="authorDashboardQueue_length" onchange="fetch(\''+base+'expanded\')"><option>10</option><option>50</option></select>'+
    '<table id="authorDashboardQueue"><tbody>'+row('FIRST')+'</tbody></table></div>'+
    '<button id="authorDashboardQueue_next" onclick="setTimeout(async()=>{document.querySelector(\'#authorDashboardQueue tbody\').innerHTML=await fetch(\''+base+'next\').then(r=>r.text());this.className=\'disabled\';},150)">Next</button>':'');
-  await route.fulfill({contentType:'text/html',headers:{'cache-control':'no-store','set-cookie':'fixture-auth=session; Path=/; Secure'},body});
+  const hasDecisions=dashboard&&stats.author>=4;
+  const decisions=body.replaceAll('Submitted Manuscripts','Manuscripts with Decisions')
+    .replaceAll('FIRST','MS-001').replace('Under Review read 4','Major Revision')
+    .replace(base+'next',base+'decision-next');
+  await route.fulfill({contentType:'text/html',headers:{'cache-control':'no-store','set-cookie':'fixture-auth=session; Path=/; Secure'},body:hasDecisions?decisions:body});
  });
  return context;
 }};
@@ -63,8 +68,13 @@ export const chromium={async launchPersistentContext(profile,options){
   assert.equal(stats.next,0,'A first-page match does not fetch other pages');
   assert.equal(stats.expanded,0,'The table is not expanded unnecessarily');
   assert.equal((await read({...input,tracked:[{number:'LAST'}]}))[0].number,'LAST','Delayed pagination waits for the new rows');
+  const revisions=await read({...input,tracked:[{number:'MS-001.R1'}]});
+  assert.equal(revisions.at(-1).number,'MS-001.R1','Older decision must not stop a revision search');
+  assert.equal(revisions[0].number,'MS-001','Original submission stays available for its date');
+  const resumed=await read({...input,tracked:[{number:'MS-001',resubmitted:true}]});
+  assert.equal(resumed.at(-1).number,'MS-001.R1','Continue after the previous decision when resubmitted');
   await stop();
-  console.log('PASS: fresh repeated reads, early match and delayed pagination');
+  console.log('PASS: fresh repeated reads, early match, delayed pagination and cross-page revision decisions');
 } finally {
   if(child){child.kill();await once(child,'exit').catch(()=>{});}
   await rm(temporary,{recursive:true,force:true});

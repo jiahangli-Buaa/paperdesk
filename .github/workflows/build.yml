@@ -1,4 +1,4 @@
-name: Desktop builds
+name: Mac build
 on:
   workflow_dispatch:
   pull_request:
@@ -10,17 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            target: macos-arm64
-            command: mac
-          - os: windows-latest
-            target: windows-x64
-            command: win
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -31,23 +21,18 @@ jobs:
         with:
           python-version: '3.13'
       - run: npm ci --no-audit --no-fund
-      - run: python scripts/prepare_runtime.py ${{ matrix.target }}
+      - run: python scripts/prepare_runtime.py macos-arm64
       - run: npm test
       - run: python scripts/smoke-credentials.py
       - run: node scripts/smoke-browsers.cjs
       - run: node scripts/smoke-desktop.cjs
-      - run: npm run package:${{ matrix.command }}
+      - run: npm run package:mac
       - run: npm run verify:package
       - run: npm run smoke:package
       - run: node scripts/smoke-first-launch.cjs
-        if: runner.os == 'macOS'
-      - run: node scripts/smoke-offline-windows.cjs
-        if: runner.os == 'Windows'
       - run: npm run release:collect
       - uses: actions/upload-artifact@v4
         with:
-          name: Paperdesk-${{ matrix.target }}
-          path: |
-            release/**/*.dmg
-            release/**/*.exe
+          name: Paperdesk-macos-arm64
+          path: release/macos-arm64/*.dmg
           if-no-files-found: error

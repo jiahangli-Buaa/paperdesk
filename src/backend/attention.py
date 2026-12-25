@@ -83,6 +83,43 @@ class Attention:
                     claimed.append(identifier)
         return {'ok': True, 'ids': claimed}
 
+    @staticmethod
+    def issue_deadlines(con, papers, stamp):
+        for paper in papers:
+            days = paper['due_days']
+            if paper['status'] != 'revision' or days is None or days > 7:
+                continue
+            threshold = next(t for t in (0, 1, 3, 7) if days <= t)
+            identifier = f"due:{paper['id']}:{paper['due_date']}:{threshold}"
+            con.execute('''INSERT OR IGNORE INTO notifications
+                (id,manuscript_id,kind,due_date,threshold,created_at) VALUES(?,?,'deadline',?,?,?)''',
+                (identifier, paper['id'], paper['due_date'], threshold, stamp))
+            # Keep only the most urgent milestone unread if the page was away for several days.
+            con.execute('''UPDATE notifications SET read_at=? WHERE manuscript_id=? AND kind='deadline'
+                AND due_date=? AND threshold>? AND read_at IS NULL''',
+                (stamp, paper['id'], paper['due_date'], threshold))
+
+    def desktop_pending(self):
+        """Check only active reminders. Never load the full event history for tray polling."""
+        prefs = self.settings()
+        if not prefs['status_desktop'] and not (prefs['deadline_desktop'] and prefs['deadline_reminders']):
+            return {'notifications': []}
+        moment = self.clock()
+        with self.connect() as con:
+            if prefs['deadline_desktop'] and prefs['deadline_reminders']:
+                due = [dict(p) for p in con.execute("""SELECT id,status,due_date FROM manuscripts
+                    WHERE status='revision' AND due_date!=''""")]
+                for paper in due:
+                    paper['due_days'] = (date.fromisoformat(paper['due_date']) - moment.date()).days
+                self.issue_deadlines(con, due, moment.isoformat(timespec='seconds'))
+            pending = con.execute("""SELECT n.id,n.kind,p.title,p.title_en,p.raw_status
+                FROM notifications n JOIN manuscripts p ON p.id=n.manuscript_id
+                WHERE n.read_at IS NULL AND n.desktop_at IS NULL
+                AND ((n.kind='status' AND ?) OR (n.kind='deadline' AND ? AND p.status='revision'
+                    AND p.due_date=n.due_date)) ORDER BY n.created_at DESC,n.rowid DESC LIMIT 500""",
+                (prefs['status_desktop'],prefs['deadline_desktop'] and prefs['deadline_reminders']))
+            return {'notifications': [dict(row) for row in pending]}
+
     def enrich(self, result):
         moment = self.clock()
         today = moment.date()
@@ -99,34 +136,23 @@ class Attention:
             if prior:
                 event.update(old_status_label=prior['new_status_label'], old_raw_status=prior['raw_status'])
             identity = status_identity(event['new_status'], event['raw_status'])
-            if not prior or status_identity(prior['new_status'], prior['raw_status']) != identity:
+            # Website events are inserted only for a status or round transition.
+            if event['source'] == 'website' or not prior or status_identity(prior['new_status'], prior['raw_status']) != identity:
                 first_observed[event['manuscript_id']] = (identity, event['happened_at'])
             previous[event['manuscript_id']] = event
         for paper in papers.values():
-            paper['submitted_days'] = self.elapsed(paper['system_submitted_at'], today)
+            paper['submitted_days'] = self.elapsed(paper['system_submitted_at'], today, moment.tzinfo)
             observed = first_observed.get(paper['id'])
             observed_at = observed[1] if observed and observed[0] == status_identity(paper['status'], paper['raw_status']) else ''
             paper['status_started_at'] = paper['status_date'] or observed_at or paper['system_submitted_at']
-            paper['status_days'] = self.elapsed(paper['status_started_at'], today)
+            paper['status_days'] = self.elapsed(paper['status_started_at'], today, moment.tzinfo)
             paper['status_days_source'] = 'status_date' if paper['status_date'] else 'observed_at' if observed_at else 'submission_date'
             paper['due_days'] = (date.fromisoformat(paper['due_date']) - today).days if paper['due_date'] else None
             paper['unread_changes'] = []
             paper['deadline_alerts'] = []
         with self.connect() as con:
             if prefs['deadline_reminders']:
-                for paper in papers.values():
-                    days = paper['due_days']
-                    if paper['status'] != 'revision' or days is None or days > 7:
-                        continue
-                    threshold = next(t for t in (0, 1, 3, 7) if days <= t)
-                    identifier = f"due:{paper['id']}:{paper['due_date']}:{threshold}"
-                    con.execute('''INSERT OR IGNORE INTO notifications
-                        (id,manuscript_id,kind,due_date,threshold,created_at) VALUES(?,?,'deadline',?,?,?)''',
-                        (identifier, paper['id'], paper['due_date'], threshold, stamp))
-                    # Keep only the most urgent milestone unread if the page was away for several days.
-                    con.execute('''UPDATE notifications SET read_at=? WHERE manuscript_id=? AND kind='deadline'
-                        AND due_date=? AND threshold>? AND read_at IS NULL''',
-                        (stamp, paper['id'], paper['due_date'], threshold))
+                self.issue_deadlines(con, papers.values(), stamp)
             notices = [dict(n) for n in con.execute('SELECT * FROM notifications WHERE read_at IS NULL ORDER BY created_at DESC,rowid DESC')]
         active = []
         for notice in notices:
@@ -150,11 +176,11 @@ class Attention:
         result.update(notifications=active, notification_settings=prefs, today=today.isoformat())
 
     @staticmethod
-    def elapsed(value, today):
+    def elapsed(value, today, zone=BEIJING):
         if not value:
             return None
         if 'T' in value:
-            start = datetime.fromisoformat(value).astimezone(BEIJING).date()
+            start = datetime.fromisoformat(value).astimezone(zone).date()
         else:
             start = date.fromisoformat(value)
         # A future portal date cannot support an elapsed-day count.

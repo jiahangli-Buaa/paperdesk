@@ -1,16 +1,15 @@
 const path = require('node:path');
 const root=path.resolve(__dirname,'../..');
-const windows=process.argv.includes('--win');
-const target=windows?'windows-x64':'macos-arm64';
+const target='macos-arm64';
 const version=require('../../package.json').version.replace(/\.0$/,'');
 const runtime=path.join(root,'build/runtime',target);
 const {componentsReady}=require('../../src/desktop/browser-components.cjs');
-if(!componentsReady(path.join(runtime,'browser-module/playwright-core'),path.join(runtime,'browsers'),windows?'win32':'darwin')){
+if(!componentsReady(path.join(runtime,'browser-module/playwright-core'),path.join(runtime,'browsers'),'darwin')){
   throw new Error('Prepare the complete native browser runtime before building the offline installer.');
 }
 module.exports={
   appId:'org.paperdesk.desktop',productName:'Paperdesk',
-  directories:{output:path.join(root,'build/work',windows?'windows-x64-offline':target),buildResources:path.join(root,'assets')},
+  directories:{output:path.join(root,'build/work',target),buildResources:path.join(root,'assets')},
   asar:true,npmRebuild:false,
   files:['src/desktop/**','package.json','!**/node_modules/**'],
   extraResources:[
@@ -33,11 +32,5 @@ module.exports={
     notarize:!!process.env.APPLE_API_KEY},
   dmg:{title:'Paperdesk 安装',window:{width:540,height:360},contents:[
     {x:150,y:170,type:'file'},{x:390,y:170,type:'link',path:'/Applications'}]},
-  win:{target:[{target:'nsis',arch:['x64']}],icon:'assets/icon.ico',
-    signAndEditExecutable:true,signExecutable:!!process.env.CSC_LINK},
-  nsis:{oneClick:false,perMachine:false,allowToChangeInstallationDirectory:true,
-    include:'build/config/installer.nsh',
-    createDesktopShortcut:true,createStartMenuShortcut:true,shortcutName:'Paperdesk',
-    deleteAppDataOnUninstall:false,artifactName:`Paperdesk-${version}-Windows-Offline.exe`},
   publish:null
 };

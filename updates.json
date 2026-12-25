@@ -2,12 +2,12 @@
   "format": "paperdesk-updates-v1",
   "version": "1.1",
   "versions": {
-    "macos-arm64": "1.2",
+    "macos-arm64": "1.3",
     "windows-x64": "1.1"
   },
-  "notes": "Mac 1.2 改进稿件刷新、返修截止日期读取与浏览器退出。Windows 继续提供 1.1。",
+  "notes": "Mac 1.3 支持按轮次查看初投、修回和决定日期。提交修回稿后可恢复跟踪，刷新未完成时可按篇重试。改进审稿和决定状态识别，避免同步时覆盖手动修改。",
   "downloads": {
-    "macos-arm64": "https://github.com/jiahangli-Buaa/paperdesk/releases/download/v1.2/Paperdesk-1.2-Mac.dmg",
+    "macos-arm64": "https://github.com/jiahangli-Buaa/paperdesk/releases/download/v1.3/Paperdesk-1.3-Mac.dmg",
     "windows-x64": "https://github.com/jiahangli-Buaa/paperdesk/releases/download/v1.1/Paperdesk-1.1-Windows-Offline.exe"
   }
 }

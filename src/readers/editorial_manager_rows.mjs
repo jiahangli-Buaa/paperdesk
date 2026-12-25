@@ -26,6 +26,9 @@ export function editorialManagerRows(tables, queueName = '') {
     for (const cells of table.slice(headerIndex + 1)) {
       const row = Object.fromEntries(Object.entries(indices).map(([field, index]) =>
         [field, index < 0 ? '' : clean(cells[index])]));
+      if (indices.submitted_at >= 0 && !/^(initial|original) /.test(headings[indices.submitted_at])) {
+        row.submission_scope = 'round';
+      }
       if (!row.raw_status && revisionQueues.has(queueName)) row.raw_status = queueName;
       if (row.title_en && !fields.number.test(label(row.number))) rows.push(row);
     }

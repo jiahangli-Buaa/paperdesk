@@ -1,3 +1,4 @@
+import {matchesSeries, coversCurrentRound, parts} from './revision_matching.mjs';
 // Application connector: only reads the signed-in author's manuscript tables.
 // Login credentials arrive on stdin and are never written to logs or files.
 import {mkdir, chmod, writeFile} from 'node:fs/promises';
@@ -8,10 +9,7 @@ import {ensureScholarOneLogin,scholarOneAuthorLink} from './scholarone_login.mjs
 import {runReader} from './reader_worker.mjs';
 let context, page, cookieHandlersReady=false;
 async function read(input) {
-const key = value => String(value || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
-const baseNumber = value => String(value || '').replace(/\.R\d+$/i, '');
-const wanted = row => input.tracked.some(paper => paper.number
-  ? baseNumber(paper.number) === baseNumber(row.number) : key(paper.title_en) === key(row.title_en));
+const wanted = row => input.tracked.some(paper => matchesSeries(paper, row));
 let stage = 'browser';
 let loginMessage = '';
 const started = Date.now(), timings = [];
@@ -60,8 +58,11 @@ try {
   await page.locator('#authorDashboardQueue').waitFor({state: 'visible'});
   setStage('author-ready');
   const collected = new Map();
-  const complete = () => input.tracked.every(paper => [...collected.values()].some(row => paper.number
-    ? baseNumber(row.number) === baseNumber(paper.number) : key(row.title_en) === key(paper.title_en)));
+  const complete = () => input.tracked.every(paper => {
+    const series = [...collected.values()].filter(row => matchesSeries(paper,row));
+    return series.some(row => coversCurrentRound(paper,row)) &&
+      (!paper.need_initial || series.some(row => parts(row.number)[1] === 0));
+  });
   const queues = ['Submitted Manuscripts', 'Manuscripts with Decisions', 'Manuscripts I Have Co-Authored'];
   for (const queue of queues) {
     // The site can remember a different queue from the previous session.
@@ -93,9 +94,10 @@ try {
     );
     for (const row of rows.filter(wanted)) {
       if (!row.number || !row.title_en || !row.raw_status) throw new Error('unrecognized_table');
-      collected.set(row.number, row);
+      if (!collected.has(row.number)) collected.set(row.number, row);
     }
-    if (complete()) break;
+    // Older and newer decisions can occupy different pages in the same queue.
+    if (queue !== 'Manuscripts with Decisions' && complete()) break;
     const next = page.locator('#authorDashboardQueue_next');
     if (!await next.isVisible() || /disabled/.test(await next.getAttribute('class') || '')) break;
     const previousPage = await page.locator('#authorDashboardQueue tbody').textContent();

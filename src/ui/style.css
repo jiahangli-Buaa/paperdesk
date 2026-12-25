@@ -152,3 +152,8 @@ body.has-background .main .deadline-summary{background:rgba(255,245,234,var(--pa
 #editor-form{max-height:calc(90vh - 2px)}
 
 .journal-actions{display:flex;align-items:center;gap:12px}.journal-actions .add-account{flex:1}.journal-actions .btn{flex-shrink:0}.btn.danger{color:#b42318;border-color:#f1b4ae;background:#fff5f4}.btn.danger:hover{background:#ffe7e4}.modal-foot .delete-entry{margin-right:auto}
+
+.papers .retry-paper{font-size:11px;padding:3px 0;height:auto}
+.drawer-body .actions{flex-wrap:wrap}
+.round-entry{font-size:12px;line-height:1.8;color:var(--muted);overflow-wrap:anywhere}
+.round-entry b{display:block;color:var(--ink)}

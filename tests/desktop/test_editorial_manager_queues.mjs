@@ -33,6 +33,11 @@ try {
       if(mode==='restoring')await new Promise(resolve=>setTimeout(resolve,300));
       queueReads++;
       const revision=endpoint==='revision';
+      if(mode==='rounds'){
+        const number=revision?'EM-100R1':'EM-100';
+        const status=revision?'Revised Manuscript Submitted':'Major Revision';
+        return route.fulfill({contentType:'text/html',body:header+'<table id="datatable"><tr><th>Manuscript Number</th><th>Title</th><th>Current Status</th></tr><tr><td>'+number+'</td><td>Fixture</td><td>'+status+'</td></tr></table>'});
+      }
       body=mode==='empty'&&!revision ? header+`<h1>Submissions Being Processed for Author</h1>
         You have no Submissions being processed. Please click the 'Author Main Menu' button to return to the Main Menu.` : header+`<h1>${revision?'Submissions Needing Revision':'Submissions Being Processed for Author'}</h1>
         <table id="datatable"><tr><th>Manuscript Number</th><th>Title</th><th>${revision?'Revision Due Date':'Current Status'}</th></tr>
@@ -75,6 +80,10 @@ try {
   const emptyReads=queueReads;
   assert.deepEqual(await readEditorialManagerQueues(page,{...input,connect_only:true}),[]);
   assert.equal(queueReads,emptyReads,'An empty authenticated queue also passes the login-only check');
+  mode='rounds';
+  await page.goto(base+'processing');
+  rows=await readEditorialManagerQueues(page,{...input,tracked:[{number:'EM-100R1'}]});
+  assert.equal(rows.at(-1).number,'EM-100R1');
   console.log('PASS: EM top/frame navigation, restored and empty queues, revision deadlines and login-only checks');
 } finally {
   if(context)await closeReaderContext(context);

@@ -137,19 +137,18 @@ function createMenus(){
   const trayImage=nativeImage.createFromPath(path.join(assets,process.platform==='darwin'?'trayTemplate.png':'icon.png')).resize({width:20,height:20});
   if(process.platform==='darwin')trayImage.setTemplateImage(true);
   tray=new Tray(trayImage);tray.setToolTip('Paperdesk · 投稿工作台');
-  tray.setContextMenu(Menu.buildFromTemplate([{label:'打开 Paperdesk',click:showWindow},{label:'刷新审稿中',click:()=>action('refresh')},{type:'separator'},{label:'退出',click:()=>app.quit()}]));
+  tray.setContextMenu(Menu.buildFromTemplate([{label:'打开 Paperdesk',click:showWindow},{label:'刷新状态',click:()=>action('refresh')},{type:'separator'},{label:'退出',click:()=>app.quit()}]));
   tray.on('click',showWindow);
 }
 async function notifyChanges(){
   if(notificationBusy || !backendBase || !Notification.isSupported())return;
   notificationBusy=true;
   try{
-    const state=await api('/api/state');const prefs=state.notification_settings||{};
-    const notices=(state.notifications||[]).filter(n=>!n.desktop_at&&prefs[n.kind==='status'?'status_desktop':'deadline_desktop']);
+    const {notifications:notices}=await api('/api/notifications/pending');
     if(!notices.length)return;
     const result=await api('/api/notifications/claim',{ids:notices.map(n=>n.id)});
     const claimed=notices.filter(n=>result.ids.includes(n.id));if(!claimed.length)return;
-    const paper=state.manuscripts.find(p=>p.id===claimed[0].manuscript_id);
+    const paper=claimed[0];
     const notice=new Notification({title:claimed.length===1?'Paperdesk · 投稿提醒':`Paperdesk · ${claimed.length} 条新提醒`,
       body:claimed.length===1?`${paper?.title_en||paper?.title||''}\n${claimed[0].kind==='deadline'?'返修截止日期临近':paper?.raw_status||'投稿状态已更新'}`:'打开 Paperdesk 查看状态变化和返修提醒。'});
     notice.on('click',()=>action('notifications'));notice.show();

@@ -7,16 +7,15 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tempfile
 import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CACHE = Path.home() / 'Library/Caches/PaperdeskDesktopBuild/downloads' if sys.platform == 'darwin' else Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'PaperdeskBuildCache/downloads'
+if sys.argv[1:] != ['macos-arm64']:
+    raise SystemExit('Usage: python3 scripts/prepare_runtime.py macos-arm64')
+TARGET = 'macos-arm64'
+CACHE = Path.home() / 'Library/Caches/PaperdeskDesktopBuild/downloads'
 CACHE.mkdir(parents=True, exist_ok=True)
-TARGET = sys.argv[1]
-if TARGET not in ('macos-arm64', 'windows-x64'):
-    raise SystemExit('Supported targets: macos-arm64, windows-x64')
 DEST = ROOT / 'build/runtime' / TARGET
 DEST.mkdir(parents=True, exist_ok=True)
 PYTHON_VERSION = '3.13.16'
@@ -42,33 +41,19 @@ def unpack_tar(archive, directory):
 
 
 if not (DEST / 'python/.ready').exists():
-    if TARGET == 'macos-arm64':
-        unpack_tar(download(PYTHON_MAC, 'cpython-macos-arm64-3.13.16.tar.gz'), DEST)
-    else:
-        archive = download(f'https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip', f'python-{PYTHON_VERSION}-embed-amd64.zip')
-        with zipfile.ZipFile(archive) as bundle:
-            bundle.extractall(DEST / 'python')
+    unpack_tar(download(PYTHON_MAC, 'cpython-macos-arm64-3.13.16.tar.gz'), DEST)
     (DEST / 'python/.ready').write_text(PYTHON_VERSION)
 
-node_platform = 'darwin-arm64' if TARGET == 'macos-arm64' else 'win-x64'
 if not (DEST / 'node/.ready').exists():
-    name = f'node-v{NODE_VERSION}-{node_platform}'
-    if TARGET == 'macos-arm64':
-        archive = download(f'https://nodejs.org/dist/v{NODE_VERSION}/{name}.tar.gz', name + '.tar.gz')
-        unpack_tar(archive, DEST)
-    else:
-        archive = download(f'https://nodejs.org/dist/v{NODE_VERSION}/{name}.zip', name + '.zip')
-        with zipfile.ZipFile(archive) as bundle:
-            for member in bundle.infolist():
-                relative = Path(member.filename).parts[1:]
-                if relative and relative[0] in ('node.exe', 'LICENSE', 'CHANGELOG.md', 'README.md'):
-                    bundle.extract(member, DEST)
+    name = f'node-v{NODE_VERSION}-darwin-arm64'
+    archive = download(f'https://nodejs.org/dist/v{NODE_VERSION}/{name}.tar.gz', name + '.tar.gz')
+    unpack_tar(archive, DEST)
     (DEST / name).rename(DEST / 'node')
     # Documentation and headers are not needed to execute the bundled readers.
     for entry in ('include', 'share', 'lib', 'node_modules'):
         if (DEST / 'node' / entry).is_dir():
             shutil.rmtree(DEST / 'node' / entry)
-    for name in ('bin/npm', 'bin/npx', 'bin/corepack', 'npm', 'npx', 'npm.cmd', 'npx.cmd', 'npm.ps1', 'npx.ps1', 'install_tools.bat', 'nodevars.bat'):
+    for name in ('bin/npm', 'bin/npx', 'bin/corepack'):
         (DEST / 'node' / name).unlink(missing_ok=True)
     (DEST / 'node/.ready').write_text(NODE_VERSION)
 
@@ -86,16 +71,11 @@ with zipfile.ZipFile(download(wheel['url'], wheel['filename'])) as bundle:
         if member.filename.startswith('tzdata/') or 'licenses/' in member.filename:
             bundle.extract(member, DEST)
 
-if TARGET == 'macos-arm64':
-    subprocess.run(['/usr/bin/swiftc', '-O', '-target', 'arm64-apple-macos14.0',
-                    str(ROOT / 'build/config/keychain.swift'), '-o', str(DEST / 'keychain-helper')], check=True)
+subprocess.run(['/usr/bin/swiftc', '-O', '-target', 'arm64-apple-macos14.0',
+                str(ROOT / 'build/config/keychain.swift'), '-o', str(DEST / 'keychain-helper')], check=True)
 
-# Playwright chooses the matched browser revisions; only the target platform changes.
-env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(DEST / 'browsers'))
-if TARGET == 'windows-x64':
-    env['PLAYWRIGHT_HOST_PLATFORM_OVERRIDE'] = 'win64'
-else:
-    env['PLAYWRIGHT_HOST_PLATFORM_OVERRIDE'] = 'mac14-arm64'
+env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(DEST / 'browsers'),
+           PLAYWRIGHT_HOST_PLATFORM_OVERRIDE='mac14-arm64')
 subprocess.run([shutil.which('node'), str(module / 'cli.js'), 'install', 'chromium', 'firefox'], env=env, check=True)
 (DEST / 'runtime-manifest.json').write_text(json.dumps({'target': TARGET, 'python': PYTHON_VERSION,
     'node': NODE_VERSION, 'playwright': json.loads((module / 'package.json').read_text())['version'],

@@ -89,7 +89,9 @@ def read_account(account, journal, tracked, data_dir, interactive=False, connect
     payload = {
         'login_url': journal['login_url'], 'username': account['username'],
         'password': password, 'tracked': [
-            {'number':p['number'], 'title_en':p['title_en']} for p in tracked],
+            {'number':p['number'], 'title_en':p['title_en'],
+             'resubmitted':bool(p.get('pending_revision')),
+             'need_initial':not p.get('system_submitted_at') or p.get('round_dates') == '{}'} for p in tracked],
         'browser_module': str(module),
         'profile_dir': str(data_dir / 'browser-profiles' / profile_name),
         'interactive': interactive, 'connect_only': connect_only, 'login_method': login_method,
@@ -166,43 +168,64 @@ def is_reject_resubmit(raw):
 
 
 def is_revision_submitted(raw):
-    return ' '.join(raw.casefold().split()) in ('revised manuscript submitted', 'revision submitted')
+    value = ' '.join(raw.casefold().split())
+    return bool(re.match(
+        r'^(?:revised (?:manuscript|submission|paper)|revision|revisions)'
+        r' (?:has been |have been |was )?(?:re)?submitted\b', value))
+
+
+def editor_stage(raw):
+    value = ' '.join(raw.casefold().split())
+    if re.search(r'\b(?:reviewers?|referees?|invitations?)\b', value):
+        for pattern, label in (
+                (r'\b(?:declin|reject)\w*', '审稿邀请被拒'),
+                (r'\bawaiting\b.*\baccept\w*', '等待接受审稿邀请'),
+                (r'\baccepted\b', '审稿邀请已接受'),
+                (r'\binvited\b', '已邀请审稿人'),
+                (r'\b(?:accept|invit|select|assign)\w*', '审稿人遴选中')):
+            if re.search(pattern, value):
+                return label
+    if re.search(r'\b(?:revisions?|revised (?:manuscript|paper)) (?:is |are )?(?:being processed|in process|processing|received)\b', value):
+        return '修回稿处理中'
+    return ''
 
 
 def normalize_status(raw, platform=''):
-    value = raw.casefold()
+    value = ' '.join(raw.casefold().split())
     if platform == 'Open Journal Systems 3.4':
-        if value.strip() in ('copyediting', 'production', 'published', 'scheduled'):
+        if value in ('copyediting', 'production', 'published', 'scheduled'):
             return 'accepted'
-        if 'must be resubmitted' in value or value.strip() == 'resubmit for review':
+        if 'must be resubmitted' in value or value == 'resubmit for review':
             return 'revision'
         if 'has been resubmitted' in value:
             return 'review'
         if 'revisions have been submitted' in value and 'decision' in value:
             return 'decision'
-    if value.strip() == 'submission':
-        return 'submitted'
-    if value.strip() == 'review':
-        return 'review'
     if is_reject_resubmit(raw):
         return 'revision'
-    if any(term in value for term in ('under review', 'awaiting reviewer scores', 'awaiting referee reports')):
+    if value in ('review','in review process') or re.search(r'\b(?:under (?:peer )?review|awaiting (?:reviewer scores|referee reports))\b', value):
         return 'review'
-    if 'reject' in value or 'decline' in value:
-        return 'rejected'
-    if 'accept' in value:
-        return 'accepted'
-    if 'withdraw' in value:
-        return 'withdrawn'
     if is_revision_submitted(raw):
         return 'submitted'
-    if 'revision' in value or 'revise' in value:
-        return 'revision'
-    if 'decision' in value or 'recommendation' in value:
-        return 'decision'
-    if 'awaiting' in value or 'editor' in value or 'assigned' in value:
+    if editor_stage(value):
         return 'editor'
-    if 'submitted' in value:
+    # Only affirmative decision phrases can stop tracking a manuscript.
+    decision = re.sub(r'^(?:(?:(?:final |editorial )?decision|completed)\s*[:\-–—]\s*|'
+                      r'(?:manuscript|paper|submission) (?:has been |is |was )?)', '', value)
+    if re.match(r'^(?:reject(?:ed|ion)?|decline[ds]?|desk reject(?:ed)?)\b', decision):
+        return 'rejected'
+    if re.match(r'^(?:(?:formal )?accept(?:ed|ance)?|provisionally accepted)\b', decision):
+        return 'accepted'
+    if re.match(r'^(?:withdrawn|withdrawal (?:confirmed|completed))\b', decision):
+        return 'withdrawn'
+    if re.search(r'\b(?:(?:major|minor) revisions?|revise|revisions? (?:requested|required|needed|due)|'
+                 r'(?:needing|needs|awaiting|incomplete) revisions?|being revised|request for revision)\b', value) or value in ('revision','revisions'):
+        return 'revision'
+    if 'decision' in value or 'recommendation' in value or 'required reviews completed' in value:
+        return 'decision'
+    if 'awaiting' in value or 'editor' in value or 'assigned' in value or value == 'in eic office':
+        return 'editor'
+    if 'submitted' in value or value in ('submission','manuscript received'):
         return 'submitted'
     return 'unknown'
 

@@ -1,5 +1,5 @@
 const fs=require('node:fs'),path=require('node:path'),{pathToFileURL}=require('node:url');
-const root=path.resolve(__dirname,'..'),target=process.platform==='darwin'?'macos-arm64':'windows-x64';
+const root=path.resolve(__dirname,'..'),target='macos-arm64';
 const runtime=process.env.PAPERDESK_TEST_RUNTIME||path.join(root,'build/runtime',target);
 process.env.PLAYWRIGHT_BROWSERS_PATH=process.env.PAPERDESK_TEST_COMPONENTS_DIR||path.join(runtime,'browsers');
 (async()=>{
